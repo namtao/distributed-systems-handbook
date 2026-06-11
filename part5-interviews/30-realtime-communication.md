@@ -2,7 +2,7 @@
 
 ## 30. Real-time Communication
 
-> **TL;DR:** Có 4 cơ chế realtime: Short Polling (đơn giản nhưng lãng phí), Long Polling (ít real-time), SSE (server push một chiều, tốt cho streaming), WebSocket (bidirectional, tốt nhất cho chat/game). Scale WebSocket qua Redis Pub/Sub để route message giữa nhiều servers.
+> **TL;DR:** Có 4 cơ chế realtime: Short Polling (đơn giản nhưng lãng phí), Long Polling (ít real-time), SSE (server push một chiều, tốt cho streaming), WebSocket (bidirectional, phù hợp cho chat/game/collaboration). Scale WebSocket bằng cách giữ connection state trên WS servers và dùng message bus để route message giữa servers.
 
 ### Polling
 
@@ -23,6 +23,7 @@ Server: Content-Type: text/event-stream
 
 - Đơn giản, auto-reconnect, native browser support
 - Phù hợp: live feed, AI streaming responses, progress updates
+- Không phù hợp nếu client cũng cần gửi realtime liên tục lên server
 
 ### WebSocket
 
@@ -33,6 +34,7 @@ Client ←→ Server (full-duplex, low latency)
 ```
 
 - Phù hợp: chat, game multiplayer, live collaboration
+- Cần quản lý connection state, heartbeat, reconnect, backpressure
 
 ### So sánh
 
@@ -45,7 +47,7 @@ Client ←→ Server (full-duplex, low latency)
 
 ### Scale WebSocket
 
-1 WebSocket = 1 kết nối mở. 1 server xử lý ~100K concurrent connections (max).
+1 WebSocket = 1 kết nối mở. Số connection/server phụ thuộc ngôn ngữ, event loop/thread model, memory/connection, TLS, heartbeat và payload rate; 100K concurrent connections/server là mốc có thể đạt với tuning tốt, không phải mặc định.
 
 **Vấn đề:** User A (server 1) muốn nhắn tin User B (server 2)?
 
@@ -53,7 +55,27 @@ Client ←→ Server (full-duplex, low latency)
 [Client A] → [WS Server 1] → [Redis Pub/Sub] → [WS Server 2] → [Client B]
 ```
 
-Redis Pub/Sub là message bus giữa WS servers → session không cần sticky.
+Redis Pub/Sub là message bus đơn giản giữa WS servers → session không cần sticky.
+
+Lưu ý: Redis Pub/Sub không persist message. Nếu WS Server 2 down hoặc subscriber reconnect, message có thể mất. Với chat/notification quan trọng, dùng Kafka, Redis Streams, database inbox, hoặc queue có persistence rồi đẩy ra WebSocket như delivery layer.
+
+### Delivery semantics
+
+WebSocket chỉ là kênh truyền hai chiều. Nó không tự đảm bảo message business đã được lưu, đã được nhận bởi user, hay không bị xử lý trùng.
+
+Với chat quan trọng thường cần:
+- Message ID duy nhất
+- Lưu message vào database trước hoặc cùng lúc với publish
+- Client ACK khi nhận
+- Retry/resync missed messages sau reconnect
+- Heartbeat để phát hiện connection chết
+
+```
+Send message:
+Client → WS Server → Message Store commit → publish to recipient server
+Recipient client → ACK message_id
+Nếu reconnect → client hỏi "messages after last_seen_id"
+```
 
 ### Decision Tree: Chọn Realtime Protocol
 

@@ -4,9 +4,15 @@
 
 ## 6. Partitioning (Sharding) — Phân mảnh dữ liệu
 
-> **TL;DR:** Partitioning chia dữ liệu ra nhiều nodes khi một node không đủ sức chứa hoặc phục vụ. Hai chiến lược chính là key range (dễ range query, dễ hotspot) và hash (phân bố đều, mất range query). Consistent hashing giải quyết vấn đề rebalancing khi thêm/xóa node. Chọn shard key đúng là quyết định quan trọng nhất — sai sẽ dẫn đến hotspot không thể sửa mà không downtime.
+> **TL;DR:** Partitioning chia dữ liệu ra nhiều nodes khi một node không đủ sức chứa hoặc phục vụ. Hai chiến lược chính là key range (dễ range query, dễ hotspot) và hash (phân bố đều, mất range query). Consistent hashing giải quyết vấn đề rebalancing khi thêm/xóa node. Chọn shard key đúng là quyết định quan trọng nhất — sai shard key có thể tạo hotspot và khiến migration rất tốn kém.
 
 **Khi nào cần:** Dữ liệu quá lớn hoặc load quá cao cho 1 node.
+
+Partitioning khác replication:
+- **Replication** tạo nhiều bản sao của cùng dữ liệu để tăng availability/read throughput.
+- **Partitioning** chia dữ liệu thành các mảnh khác nhau để mỗi node chỉ giữ một phần.
+
+Trong thực tế hai kỹ thuật thường đi cùng nhau: mỗi partition lại có nhiều replicas.
 
 ### Partitioning by Key Range
 
@@ -39,10 +45,21 @@ shard = hash(key) % number_of_shards
 |-----------|--------|---------|-----------|
 | **Range-based** | Chia theo khoảng giá trị | Dễ range query | Hotspot nếu data không đều |
 | **Hash-based** | `hash(key) % N` | Phân bố đều | Mất range query |
-| **Directory-based** | Bảng tra cứu key → shard | Linh hoạt | Bảng tra cứu = single point of failure |
+| **Directory-based** | Bảng tra cứu key → shard | Linh hoạt | Metadata phức tạp; directory phải được replicate/cache cẩn thận |
 | **Geo-based** | Chia theo vùng địa lý | Giảm latency | Phân bố không đều |
 
-> **Chọn shard key đúng là quan trọng nhất:** cần phân bố đều, thường xuất hiện trong queries, không tạo hot spots.
+> **Chọn shard key đúng là quan trọng nhất:** cần phân bố đều, thường xuất hiện trong queries, không tạo hot spots, và hạn chế cross-shard transaction/query.
+
+**Ví dụ chọn shard key:**
+
+| Bài toán | Shard key hợp lý | Vì sao |
+|---------|------------------|-------|
+| Multi-tenant SaaS | `tenant_id` | Query thường theo tenant, dễ cô lập khách hàng lớn |
+| Chat messages | `conversation_id` | Load/read theo cuộc trò chuyện |
+| User profile | `user_id` | Truy cập trực tiếp theo user |
+| Time-series raw events | hash của `device_id` + time bucket | Tránh mọi write đổ vào partition "hiện tại" |
+
+Shard key xấu thường là key tăng đơn điệu như timestamp hoặc auto-increment id, vì write mới nhất sẽ dồn vào cùng một shard.
 
 ### Secondary Indexes trên Partitioned Data
 
@@ -96,7 +113,7 @@ Tạo nhiều partitions (1000) cho ít nodes (10):
 → Dùng trong Elasticsearch, Riak, Couchbase.
 
 **Automatic vs Manual Rebalancing:**
-- **Automatic** (Cassandra): Nhanh nhưng nguy hiểm — nếu node chậm do GC → cluster quyết định rebalance → tăng tải thêm → cascade failure.
+- **Automatic:** Ít thao tác tay nhưng cần guardrail — nếu node chậm do GC mà cluster tự di chuyển nhiều data, tải nền có thể làm sự cố nặng hơn.
 - **Manual** (Couchbase): Chậm hơn nhưng an toàn — operator kiểm soát khi nào và di chuyển bao nhiêu.
 
 ---

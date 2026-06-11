@@ -42,8 +42,10 @@ sc.textFile("s3://my-bucket/logs/*.txt") \
   .map(lambda word: (word, 1)) \
   .reduceByKey(lambda a, b: a + b) \
   .saveAsTextFile("s3://my-bucket/output/")
-# → Giữ intermediate data trong RAM → 10-100x nhanh hơn Hadoop MapReduce
+# → Có thể giữ intermediate data trong RAM → thường nhanh hơn Hadoop MapReduce cho pipeline nhiều bước
 ```
+
+Con số nhanh hơn phụ thuộc workload. Spark thường thắng rõ khi pipeline có nhiều bước lặp lại và intermediate data fit trong memory; nếu job bị giới hạn bởi network shuffle hoặc đọc/ghi S3/HDFS, lợi ích có thể nhỏ hơn.
 
 **Joins trong Batch Processing:**
 ```
@@ -84,7 +86,7 @@ Topic được chia thành Partitions:
 
 **Kafka đặc biệt vì:**
 - **Log-based broker:** Messages được lưu trên disk, không xóa sau khi consumed
-- **Consumer tự track offset:** Mỗi consumer nhớ đọc đến đâu → restart không mất messages
+- **Consumer tự track offset:** Mỗi consumer nhớ đọc đến đâu; nếu commit offset đúng và message còn trong retention, restart có thể đọc tiếp/replay
 - **Replay:** Consumer có thể quay lại đọc lại messages cũ (audit, debug, re-processing)
 
 **Windowing trong Stream Processing:**
@@ -112,11 +114,13 @@ At-least-once: Message được process ít nhất 1 lần
   → Message được process lại khi consumer restart
   → OK nếu operation idempotent (ví dụ: SET value = X)
 
-Exactly-once: Message được process đúng 1 lần
+Exactly-once: Trong phạm vi stream processor, kết quả state/output được commit đúng một lần về mặt logic
   → Cần transactional mechanisms (Kafka Streams + transactional producers)
   → Khó implement, overhead cao hơn
-  → Cần thiết cho: payment processing, financial transactions
+  → External side effects vẫn cần idempotency/deduplication riêng
 ```
+
+Điểm dễ nhầm: "exactly-once" của Kafka/Flink không có nghĩa là gọi API thanh toán bên ngoài đúng một lần trong mọi tình huống. Nếu consumer đã charge thẻ rồi crash trước khi commit transaction, retry vẫn có thể gọi lại API. Với external systems, vẫn cần idempotency key, transaction outbox, hoặc reconciliation.
 
 **CDC — Change Data Capture:**
 ```

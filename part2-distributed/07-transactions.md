@@ -4,7 +4,7 @@
 
 ## 7. Transactions & Isolation
 
-> **TL;DR:** Transaction nhóm nhiều thao tác thành một đơn vị all-or-nothing, đảm bảo ACID. Isolation level quyết định mức độ các transactions đồng thời cô lập nhau — từ Read Uncommitted (yếu nhất, gần như không ai dùng) đến Serializable (mạnh nhất, chậm nhất). Race conditions nguy hiểm nhất là Write Skew — chỉ Serializable mới giải quyết được. PostgreSQL hiện đại dùng SSI (Serializable Snapshot Isolation) để đạt Serializable mà không block reads.
+> **TL;DR:** Transaction nhóm nhiều thao tác thành một đơn vị all-or-nothing, đảm bảo ACID. Isolation level quyết định mức độ các transactions đồng thời cô lập nhau — từ Read Uncommitted (yếu nhất, gần như không ai dùng) đến Serializable (mạnh nhất). Race conditions nguy hiểm nhất là Write Skew: Snapshot Isolation vẫn có thể sai, còn Serializable hoặc constraint/lock được thiết kế đúng mới chặn được. PostgreSQL hiện đại dùng SSI (Serializable Snapshot Isolation) để đạt Serializable mà không block reads trong trường hợp thông thường.
 
 ### Transaction là gì?
 
@@ -46,14 +46,15 @@ Transaction thấy snapshot nhất quán tại thời điểm bắt đầu — m
 
 *Implement bằng MVCC (Multi-Version Concurrency Control):* DB giữ nhiều versions của mỗi row, đánh dấu bằng transaction ID. Mỗi transaction chỉ thấy versions đã commit trước khi nó bắt đầu.
 
-**Serializable (mạnh nhất):** Kết quả như chạy tuần tự. Giải quyết mọi race conditions. Chậm nhất.
+**Serializable (mạnh nhất):** Kết quả tương đương một thứ tự chạy tuần tự nào đó. Đây là mức isolation dễ reason nhất về correctness, nhưng có thể tốn chi phí hơn hoặc phải retry nhiều hơn khi conflict cao.
 
 ### Khi nào chọn Isolation Level nào?
 
 | Use case | Level | Lý do |
 |---------|-------|-------|
-| E-commerce inventory check | Snapshot Isolation | Phantom reads không nghiêm trọng, performance cần cao |
-| Bank transfer | Serializable | Write skew là thảm họa |
+| Inventory decrement 1 SKU | Read Committed + atomic conditional update, hoặc lock row | `UPDATE ... SET stock = stock - 1 WHERE stock > 0` tránh lost update |
+| Inventory/reservation nhiều điều kiện | Serializable hoặc explicit locks/constraints | Tránh oversell/write skew trên nhiều rows |
+| Bank transfer | Serializable hoặc lock/constraint rất rõ | Sai lệch tiền là thảm họa |
 | Social feed reads | Read Committed | Default đủ tốt |
 | Report generation | Repeatable Read | Nhất quán trong 1 query lớn |
 
@@ -78,9 +79,9 @@ T1 (Alice): SELECT count(on_call=true) = 2 → OK
 T2 (Bob):   SELECT count(on_call=true) = 2 → OK
 T1: UPDATE alice.on_call = false
 T2: UPDATE bob.on_call  = false
-Kết quả: không ai on-call! 💀
+Kết quả: không ai on-call!
 ```
-Alice và Bob ghi vào **objects khác nhau** → SELECT FOR UPDATE không đủ. Giải pháp duy nhất đảm bảo: **Serializable isolation**.
+Alice và Bob ghi vào **objects khác nhau** nên lock từng row bác sĩ có thể không đủ nếu không lock đúng phạm vi điều kiện. Cách tổng quát ở mức database isolation là **Serializable**. Cách khác là thiết kế constraint/materialized row hoặc explicit lock đại diện cho invariant "luôn có ít nhất một bác sĩ on-call".
 
 Pattern write skew:
 1. SELECT để kiểm tra điều kiện
@@ -93,7 +94,7 @@ Các ví dụ: đặt phòng (double-booking), username unique, trò chơi nhi�
 
 **2PL — Two-Phase Locking (Cách truyền thống):**
 
-Thuật toán được dùng trong PostgreSQL, MySQL (trước PostgreSQL 9.1).
+Đây là cách truyền thống để đạt serializability trong nhiều hệ quản trị database: lock trước khi đọc/ghi, giữ lock đến cuối transaction. PostgreSQL hiện đại không dùng 2PL làm cơ chế Serializable chính; nó dùng SSI. MySQL InnoDB dùng MVCC kết hợp locking/next-key locks cho nhiều trường hợp.
 
 ```
 Phase 1 (Expanding): Acquire locks
@@ -127,7 +128,7 @@ FOR SHARE;
 -- → Ngăn transaction khác INSERT booking trong khoảng thời gian này
 ```
 
-**SSI — Serializable Snapshot Isolation (Cách hiện đại — PostgreSQL 9.1+):**
+**SSI — Serializable Snapshot Isolation (PostgreSQL 9.1+):**
 
 Cải tiến so với 2PL: không block reads, chỉ abort khi có conflict thực sự.
 

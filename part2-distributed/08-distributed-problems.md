@@ -16,7 +16,7 @@ Khi A gửi request đến B và không nhận được response, **A không th�
 - B đang xử lý nhưng chậm
 - B đã xử lý và gửi response nhưng response bị drop
 
-**Timeout** là cách duy nhất detect failure — nhưng timeout ngắn → false positives; timeout dài → chậm phát hiện failure thực sự.
+**Timeout** là cách thực dụng để nghi ngờ failure — nhưng timeout ngắn → false positives; timeout dài → chậm phát hiện failure thực sự. Distributed systems thường không "biết chắc node đã chết", chỉ biết node không phản hồi trong thời gian chấp nhận được.
 
 ### Clocks không đáng tin cậy
 
@@ -35,7 +35,7 @@ Khi nhận event: counter = max(local, received) + 1
 → KHÔNG đảm bảo ngược lại: timestamp nhỏ hơn ≠ xảy ra trước
 → Không detect được concurrent events
 ```
-Dùng khi: Total ordering cho Raft log, unique ID generation theo thứ tự.
+Dùng khi cần một thứ tự logic đơn giản giữa events có quan hệ nhân quả. Nếu cần total order thực sự, thường phải thêm tie-breaker như `(lamport_timestamp, node_id)` hoặc dùng consensus/log replication.
 
 **Vector Clock — Detect concurrent events:**
 ```
@@ -49,7 +49,7 @@ A và B ghi đồng thời (chưa sync):
   B:  [A:0, B:2]
   → Không so sánh được → concurrent → có thể conflict
 ```
-Dùng trong: Amazon DynamoDB (phát hiện conflicts), Riak (conflict resolution), distributed debugging.
+Dùng trong: hệ thống Dynamo-style/Riak để phát hiện conflicts, một số hệ replicated data, distributed debugging. Lưu ý: nhiều managed databases hiện đại không expose vector clock trực tiếp cho người dùng.
 
 | | Lamport Timestamp | Vector Clock |
 |--|-----------------|-------------|
@@ -98,8 +98,8 @@ Node A vẫn nghĩ mình là Leader!
 
 **Giải pháp: Quorum (majority vote)**
 ```
-1 node tin "mình là leader"    → không đủ (có thể sai)
-Majority nodes tin "X là leader" → đủ (không thể 2 majorities cùng lúc)
+1 node tin "mình là leader"      → không đủ (có thể sai)
+Majority/quorum xác nhận leader X → an toàn hơn, vì hai majorities trong cùng membership sẽ giao nhau
 ```
 
 **Byzantine Faults — Khi nodes nói dối:**

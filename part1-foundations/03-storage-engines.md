@@ -2,9 +2,9 @@
 
 ## 3. Database lưu dữ liệu thế nào bên trong?
 
-> **TL;DR:** Mục này giải thích cơ chế hoạt động bên trong của các storage engine phổ biến: Hash Index (đơn giản, in-memory), LSM-Tree (tối ưu cho write như Cassandra/RocksDB), và B-Tree (cân bằng đọc/ghi như PostgreSQL/MySQL). Ngoài ra, mục này còn phân biệt OLTP (giao dịch hàng ngày) với OLAP (phân tích dữ liệu) và giải thích tại sao column-oriented storage nhanh hơn 10-100x cho analytics. Đây là kiến thức ít ai biết nhưng giúp bạn hiểu tại sao các database có performance đặc trưng khác nhau và chọn đúng công cụ.
+> **TL;DR:** Mục này giải thích cơ chế hoạt động bên trong của các storage engine phổ biến: Hash Index (đơn giản, in-memory), LSM-Tree (tối ưu cho write như Cassandra/RocksDB), và B-Tree (cân bằng đọc/ghi như PostgreSQL/MySQL). Ngoài ra, mục này còn phân biệt OLTP (giao dịch hàng ngày) với OLAP (phân tích dữ liệu) và giải thích tại sao column-oriented storage thường nhanh hơn nhiều cho analytics khi query chỉ cần một phần cột. Đây là kiến thức ít ai biết nhưng giúp bạn hiểu tại sao các database có performance đặc trưng khác nhau và chọn đúng công cụ.
 
-Đây là kiến thức ít ai biết nhưng giúp bạn hiểu tại sao PostgreSQL và Cassandra có performance đặc trưng khác nhau.
+Storage engine là lớp quyết định dữ liệu được ghi ra disk, index, compact, recover sau crash như thế nào. Hiểu lớp này giúp bạn biết vì sao PostgreSQL, MySQL, Cassandra, RocksDB hay BigQuery có performance rất khác nhau dù đều là "database".
 
 ### Tại sao storage engine quan trọng?
 
@@ -16,7 +16,7 @@ SSD sequential write:  ~500 MB/s
 SSD random write:       ~100 MB/s  ← 5x chậm hơn
 ```
 
-Design tốt = minimize random I/O.
+Design tốt thường cố giảm random I/O trên hot path, nhưng phải đánh đổi với read amplification, write amplification, space amplification, và độ phức tạp vận hành.
 
 ### Hash Index (Bitcask) — Đơn giản nhất
 
@@ -57,8 +57,8 @@ Background: Compact & merge SSTables (giảm số file, xóa data cũ)
 
 **Bloom Filter:** Trước khi tìm trong SSTable, hỏi bloom filter "key này có tồn tại không?" → tránh disk read không cần thiết.
 
-**Ưu điểm:** Writes rất nhanh (sequential), space efficient.
-**Nhược điểm:** Reads có thể phải check nhiều SSTables.
+**Ưu điểm:** Writes rất nhanh vì ghi tuần tự, hợp với write-heavy workload.
+**Nhược điểm:** Reads có thể phải check nhiều SSTables; compaction chạy nền có thể tạo I/O spike; tuning sai dễ làm latency P99 xấu.
 
 **LSM-Tree Compaction Levels:**
 ```
@@ -75,7 +75,7 @@ Compaction: Level N đầy → merge xuống Level N+1
 
 **Write amplification:** 1 write lên Memtable → flush ra L0 → compact xuống L1 → compact xuống L2...
 → Data thực sự được ghi nhiều lần (tiêu tốn SSD write endurance, I/O).
-→ RocksDB write amplification ≈ 10-30× (1 byte user data → 10-30 bytes disk write).
+→ Con số phụ thuộc workload và cấu hình compaction; điểm cần nhớ là LSM đổi random writes thành sequential writes, nhưng trả giá bằng ghi lại dữ liệu nhiều lần.
 
 **Sparse Index trong SSTable:**
 ```
@@ -107,7 +107,7 @@ Tìm "handsome": nằm giữa "hammer" (64) và "hardware" (192)
   Leaves (actual data)
 ```
 
-**Đọc:** Đi từ root → so sánh key → đến leaf. Với B-tree 4 levels, branching factor 500: 500⁴ = 62.5 tỉ entries, chỉ cần **4 disk reads!**
+**Đọc:** Đi từ root → so sánh key → đến leaf. Vì mỗi page chứa nhiều keys, cây thường rất thấp. Với B-tree 4 levels, branching factor 500 có thể index lượng dữ liệu rất lớn; nếu page chưa có trong cache thì mỗi level có thể cần một lần đọc disk.
 
 **WAL (Write-Ahead Log):** Ghi vào WAL trước khi sửa page. Nếu crash → recover từ WAL. Đảm bảo Durability (ACID).
 
@@ -150,7 +150,7 @@ Row-oriented: [id, date, product, qty, price] [id, date, product, qty, price] ..
               → Đọc cả row dù chỉ cần 2 cột
 
 Column-oriented: [all dates] [all products] [all prices] ...
-                → Chỉ đọc columns cần thiết → nhanh hơn 10-100x cho analytics
+                → Chỉ đọc columns cần thiết → thường nhanh hơn nhiều cho analytics
 ```
 
 **Compression trong column-oriented storage:**

@@ -2,7 +2,7 @@
 
 ## Appendix — Số liệu cần nhớ
 
-> **TL;DR:** Latency hierarchy: L1 cache (1ns) → RAM (100ns) → SSD (100μs) → HDD (10ms) → cross-region network (50-150ms). Throughput: Redis 100K+ ops/s, Kafka 1M+ msg/s, PostgreSQL 5-10K QPS. 5 mental models quan trọng nhất: everything fails, mọi thứ là trade-off, immutability đơn giản hóa, derived data có thể rebuild, end-to-end argument.
+> **TL;DR:** Latency hierarchy để ước tính nhanh: L1 cache (~1ns) → RAM (~100ns) → SSD random read (~100μs) → HDD seek (~10ms) → cross-region network (~50-150ms). Throughput của Redis/Kafka/PostgreSQL phụ thuộc workload nên chỉ dùng làm mốc phỏng vấn, không thay benchmark. 5 mental models quan trọng nhất: everything fails, mọi thứ là trade-off, immutability đơn giản hóa, derived data có thể rebuild, end-to-end argument.
 
 ### Latency Numbers
 
@@ -20,10 +20,10 @@
 
 | Component | Throughput |
 |-----------|-----------|
-| PostgreSQL | 5,000–10,000 QPS |
-| Redis | 100,000+ ops/s |
-| Kafka | 1M+ msg/s (cluster) |
-| 1 App server (4 core) | 10,000–50,000 req/s |
+| PostgreSQL | Vài nghìn đến hàng chục nghìn QPS cho query đơn giản, tùy index/hardware |
+| Redis | 100,000+ ops/s cho command đơn giản trên cấu hình phù hợp |
+| Kafka | Có thể đạt 1M+ msg/s ở cluster được tune tốt |
+| 1 App server (4 core) | Rất tùy workload; API gọi DB/downstream thấp hơn static/simple API rất nhiều |
 
 ### Công thức tính nhanh
 
@@ -68,7 +68,7 @@ Bắt đầu từ câu hỏi:
 ├── Dữ liệu nhiều mối quan hệ phức tạp?
 │   → Neo4j
 │
-├── Nhiều writes, wide rows, scale horizontal cực đại?
+├── Nhiều writes, wide rows, scale ngang theo partition key rõ?
 │   → Cassandra
 │
 └── Full-text search?
@@ -77,7 +77,7 @@ Bắt đầu từ câu hỏi:
 
 **Chọn Message Queue:**
 ```
-├── Cần ordering, replay, high throughput (1M+/s)?
+├── Cần ordering theo partition, replay, high throughput?
 │   → Apache Kafka
 │
 ├── Task queue đơn giản, routing phức tạp?
@@ -86,7 +86,7 @@ Bắt đầu từ câu hỏi:
 ├── Cloud-native, managed, không muốn quản lý?
 │   → AWS SQS/SNS, Google Pub/Sub
 │
-└── In-memory, low latency, pub/sub đơn giản?
+└── In-memory, low latency, stream/pub-sub đơn giản?
     → Redis Streams
 ```
 
@@ -105,7 +105,7 @@ Bắt đầu từ câu hỏi:
 **Consistency Level Decision:**
 ```
 Cần consistency level nào?
-├── Financial, inventory, identity → Linearizable (single-leader, 2PL)
+├── Financial, inventory, identity → Linearizable/transactional path
 ├── Social feed, comments, likes → Eventual consistency (OK)
 ├── Shopping cart → Eventual consistency (mất item = bad UX → merge tốt hơn)
 └── Location tracking → Weak consistency (stale 5s là chấp nhận được)
@@ -123,7 +123,7 @@ Cần consistency level nào?
 - [ ] Logging không in sensitive data (passwords, tokens, PII)
 
 **Database:**
-- [ ] Indexes cho tất cả columns trong WHERE/JOIN/ORDER BY
+- [ ] Indexes cho các query quan trọng trong WHERE/JOIN/ORDER BY, có kiểm tra selectivity và write cost
 - [ ] EXPLAIN ANALYZE chạy trên queries nặng nhất
 - [ ] Connection pool được configure đúng
 - [ ] Backup và restore được test trong 30 ngày gần nhất
@@ -162,7 +162,7 @@ Leader-Follower, Multi-Master, Leaderless, Read Repair, Anti-entropy, Hinted Han
 Linearizability, Sequential Consistency, Causal Consistency, Eventual Consistency, CAP, PACELC (PA/EL vs PC/EC)
 
 **Caching:**
-Cache-aside, Write-through, Write-back, LRU, LFU, Cache Stampede, Sloppy Quorum
+Cache-aside, Write-through, Write-back, LRU, LFU, Cache Stampede, Stale-while-revalidate
 
 **Microservices:**
 Saga (Choreography/Orchestration), Circuit Breaker, Bulkhead, Service Mesh, BFF, Strangler Fig

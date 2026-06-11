@@ -4,15 +4,15 @@
 
 ## 9. Consistency & Consensus
 
-> **TL;DR:** Consistency và Consensus là hai trụ cột lý thuyết của distributed systems. Linearizability đảm bảo hành xử như một bản sao duy nhất — mạnh nhưng tốn kém. CAP theorem cho thấy khi có network partition, phải chọn giữa consistency và availability. Raft là thuật toán consensus thực dụng nhất hiện nay (dùng trong etcd, Kubernetes). 2PC đảm bảo distributed transactions nhưng có thể bị block khi coordinator crash — đây là lý do microservices tránh 2PC.
+> **TL;DR:** Consistency và Consensus là hai trụ cột lý thuyết của distributed systems. Linearizability làm hệ thống hành xử như một bản sao duy nhất — mạnh nhưng tốn kém. CAP theorem cho thấy khi có network partition, phải chọn giữa consistency và availability. Raft là thuật toán consensus thực dụng, dễ học hơn Paxos và được dùng rộng rãi trong etcd/Consul. 2PC đảm bảo distributed transactions nhưng có thể bị block khi coordinator crash — đây là lý do microservices tránh 2PC.
 
 ### Linearizability — Nhất quán tuyệt đối
 
-> **TL;DR (Linearizability):** Linearizability làm hệ thống phân tán "trông như" chỉ có một máy duy nhất. Sau khi một write hoàn thành, bất kỳ read nào từ bất kỳ node nào cũng phải thấy giá trị mới. Cost là performance và availability khi có partition.
+> **TL;DR (Linearizability):** Linearizability làm hệ thống phân tán "trông như" chỉ có một máy duy nhất. Sau khi một write hoàn thành, bất kỳ read nào bắt đầu sau đó phải thấy giá trị mới. Cost là performance và availability khi có partition.
 
 **Là gì:** Hành xử như chỉ có **1 bản sao dữ liệu**, mọi operations đều atomic.
 
-**Nghĩa thực tế:** Sau khi một write HOÀN THÀNH, mọi read sau đó phải thấy giá trị mới — không có ngoại lệ, không cần chờ sync.
+**Nghĩa thực tế:** Sau khi một write HOÀN THÀNH, mọi read bắt đầu sau thời điểm đó phải thấy giá trị mới. Read chạy đồng thời với write có thể thấy giá trị cũ hoặc mới tùy thứ tự linearization.
 
 **Khi nào cần:**
 - **Lock & Leader election:** Chỉ 1 node acquire lock tại 1 thời điểm
@@ -27,7 +27,7 @@
 
 3 tính chất:
 - **C:** Linearizability (consistency mạnh)
-- **A:** Mọi request đều nhận được response
+- **A:** Mọi request đến một node còn sống đều nhận được response không lỗi trong thời gian hữu hạn
 - **P:** Hoạt động khi network bị chia cắt
 
 **Sự thật:** **P không optional** trong hệ thống phân tán qua network — partition có thể xảy ra bất kỳ lúc nào. Câu hỏi thực là: **khi partition xảy ra, sacrifice C hay A cho từng operation cụ thể?**
@@ -36,7 +36,7 @@
 |-|-----|-----|
 | **Ưu tiên** | Consistency | Availability |
 | **Khi partition** | Ngừng serve requests (hoặc majority only) | Tiếp tục serve, có thể return stale data |
-| **Ví dụ** | HBase, ZooKeeper, etcd, PostgreSQL primary khi không đủ quorum/replica sync | Cassandra, DynamoDB, CouchDB |
+| **Ví dụ** | HBase, ZooKeeper, etcd, PostgreSQL primary khi không đủ quorum/replica sync | Cassandra/Dynamo-style systems, CouchDB; DynamoDB tùy API và consistency option |
 | **Phù hợp** | Ngân hàng, giao dịch quan trọng | Mạng xã hội, shopping cart |
 
 ### PACELC — Mở rộng CAP Theorem

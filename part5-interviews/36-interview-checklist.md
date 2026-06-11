@@ -52,7 +52,7 @@
 | **BFF** | Mỗi client cần API khác | Thêm service cần maintain |
 | **Strangler Fig** | Migrate legacy dần dần | Phức tạp routing, tồn tại lâu |
 | **Bulkhead** | Cô lập failure | Thêm resource allocation |
-| **Sidecar** | Cross-cutting concerns | Overhead, cần K8s |
+| **Sidecar** | Cross-cutting concerns | Overhead, vận hành phức tạp |
 
 ### Tư duy theo cấp độ
 
@@ -238,13 +238,13 @@ API Server → [Notification Service] → [Kafka: notif-jobs]
 **Ước tính:**
 ```
 100B messages/ngày → ~1.16M messages/s (peak ~3.5M/s)
-Average message ~100B → 100B × 100B = ~10TB/ngày
+Average message ~100 bytes → 100B messages × 100 bytes = ~10TB/ngày
 User connections: 500M DAU × 1 WS connection = 500M connections cần phân tán
 ```
 
 **Thiết kế:**
 ```
-Client A ──[WS]── [Chat Server 1] ──[Redis Pub/Sub]── [Chat Server 2] ──[WS]── Client B
+Client A ──[WS]── [Chat Server 1] ──[Message Bus]── [Chat Server 2] ──[WS]── Client B
                         ↓
                [Message Queue (Kafka)]
                         ↓
@@ -255,14 +255,14 @@ Client A ──[WS]── [Chat Server 1] ──[Redis Pub/Sub]── [Chat Serv
 ```
 Schema: PRIMARY KEY (chat_id, message_id DESC)
 → Đọc 20 messages mới nhất = single partition range scan
-→ Write throughput cực cao (LSM-Tree append-only)
+→ Write throughput cao cho workload append-heavy, partition key phân bố đều
 → Scale horizontal tự nhiên theo chat_id hash
 ```
 
 **Các thành phần:**
-1. **WebSocket Server:** 1 server giữ ~100K connections. User A (server 1) nhắn User B (server 2) → route qua Redis Pub/Sub.
+1. **WebSocket Server:** Số connections/server phụ thuộc tuning; 100K là mốc có thể đạt, không phải mặc định. User A ở server 1 nhắn User B ở server 2 → route qua message bus.
 2. **Presence Service:** Client heartbeat mỗi 5s. Redis TTL 30s → nếu không heartbeat → offline. Scale với Redis Cluster.
-3. **Message ID:** Snowflake ID (timestamp-based, sortable) → đảm bảo ordering trong chat.
+3. **Message ID:** Snowflake/ULID sortable gần theo thời gian; ordering chuẩn trong từng chat nên dựa vào sequence per conversation hoặc server-assigned order.
 4. **Offline users:** Nếu user offline → lưu message vào Cassandra → khi online, client sync missed messages.
 5. **Push notification:** Khi user offline hoàn toàn → trigger Notification System ở trên.
 
@@ -305,13 +305,13 @@ Timeline:
   Client RETRY → charge 2 lần???
 
 Giải pháp: Idempotency Key
-  Client tạo UUID mới cho mỗi payment ATTEMPT (không phải mỗi order)
+  Client tạo idempotency key cho mỗi logical payment operation và dùng lại key đó khi retry
   Server:
     INSERT INTO transactions(idempotency_key, status, amount, ...)
     ON CONFLICT (idempotency_key) DO NOTHING
     RETURNING *;
 
-  Nếu key đã tồn tại → trả về kết quả cũ, không charge lại
+  Nếu INSERT không trả row vì key đã tồn tại → SELECT transaction cũ và trả lại, không charge lại
   Lưu key 24-48h (đủ để cover mọi retry scenario)
 ```
 

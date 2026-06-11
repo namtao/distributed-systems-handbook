@@ -4,7 +4,7 @@
 
 > **TL;DR:** Mục này giải thích ba mô hình dữ liệu chính — Relational (SQL), Document (NoSQL), và Graph — mỗi loại phù hợp với một bài toán khác nhau. Relational model mạnh về JOIN và ACID, Document model tối ưu cho dữ liệu dạng cây ít quan hệ chéo, còn Graph model lý tưởng khi dữ liệu chủ yếu là mối quan hệ. Chọn sai data model ngay từ đầu sẽ gây đau đầu khi scale, vì vậy cần hiểu trade-off của từng loại trước khi quyết định.
 
-Data model quyết định bạn có thể làm gì với dữ liệu, và hệ thống có scale được không.
+Data model quyết định bạn biểu diễn dữ liệu thế nào, query dữ liệu ra sao, và khi dữ liệu lớn lên thì điểm đau sẽ nằm ở đâu. Không có model nào "tốt nhất" cho mọi bài toán: mỗi model tối ưu cho một kiểu truy cập khác nhau.
 
 ### Relational Model (SQL)
 
@@ -27,9 +27,11 @@ WHERE u.id = 1;
 ```
 
 **Ưu điểm:** JOIN mạnh, ACID transactions, schema chặt, mature ecosystem.
-**Nhược điểm:** Object-relational mismatch, khó scale horizontal.
+**Nhược điểm:** Object-relational mismatch; scale ngang phức tạp hơn khi dữ liệu có nhiều JOIN/transaction xuyên shard.
 
-**Object-Relational Mismatch:** Code dùng objects/arrays, DB lưu thành bảng phẳng. Cần ORM để convert qua lại → thêm complexity.
+**Object-Relational Mismatch:** Code thường dùng objects/arrays, còn database quan hệ lưu thành bảng phẳng. ORM giúp convert qua lại, nhưng cũng thêm complexity: lazy loading, N+1 query, mapping khó hiểu, migration schema.
+
+**Khi SQL hợp:** dữ liệu có quan hệ rõ, cần constraint, cần transaction mạnh, cần query linh hoạt. Ví dụ: đơn hàng, thanh toán, kế toán, inventory.
 
 ### Document Model (NoSQL — MongoDB)
 
@@ -48,16 +50,28 @@ WHERE u.id = 1;
 ```
 
 **Ưu điểm:**
-- **Locality:** Tất cả thông tin của 1 object ở 1 chỗ → read 1 lần thay vì JOIN nhiều bảng
-- **Schema flexible:** Thêm field mới không cần migrate
-- **Dễ scale horizontal:** Không có JOIN → dễ phân tán
+- **Locality:** Tất cả thông tin thường đọc cùng nhau nằm trong 1 document → read 1 lần thay vì JOIN nhiều bảng
+- **Schema flexible:** Thêm field mới dễ hơn, không nhất thiết phải migrate toàn bộ ngay
+- **Dễ partition hơn trong một số workload:** Nếu query chủ yếu theo document id hoặc tenant id, có thể phân tán theo key khá tự nhiên
 
-**Nhược điểm:** JOIN yếu, không có safety net schema, khó query nhiều chiều.
+**Nhược điểm:** JOIN yếu hoặc phải làm ở application layer, constraint yếu hơn SQL, dễ sinh dữ liệu không đồng nhất nếu app không kiểm soát schema.
 
 > ⚠️ **Khi nào KHÔNG dùng Document Model:**
 > - Khi cần nhiều-nhiều relationships thường xuyên
-> - Khi cần ACID transactions cross-documents
+> - Khi cần ACID transactions cross-documents thường xuyên
 > - Khi schema cần được enforce nghiêm ngặt
+
+**Câu hỏi quan trọng:** dữ liệu này thường được đọc theo "một cây" hay theo "nhiều quan hệ chéo"?
+
+```
+Hợp với document:
+User profile → addresses → preferences
+Đọc profile thường cần cả cụm này cùng lúc
+
+Không hợp bằng:
+User ↔ groups ↔ permissions ↔ projects
+Query thường đi qua nhiều quan hệ nhiều-nhiều
+```
 
 ### Schema-on-write vs Schema-on-read (Chi tiết)
 
@@ -127,7 +141,7 @@ Nhưng khi xuất hiện **quan hệ nhiều-nhiều (many-to-many):**
 // User: {name: "Nam", skill_ids: [1, 3]}
 // → Document model giờ trông giống relational model
 ```
-→ Document DB không thể thoát khỏi JOIN — chỉ là JOIN được thực hiện ở application layer thay vì DB layer.
+→ Document DB không làm biến mất nhu cầu JOIN. Nó chỉ chuyển JOIN sang application layer, denormalize dữ liệu, hoặc giới hạn kiểu query bạn có thể chạy hiệu quả.
 
 ### Graph Model (Neo4j)
 
@@ -148,7 +162,9 @@ RETURN DISTINCT friends_of_friends.name
 | Data "cây" ít nested, schema thay đổi thường | Document (MongoDB) |
 | Mạng xã hội, recommendation, shortest path | Graph (Neo4j) |
 | Full-text search | Elasticsearch |
-| Cần scale horizontal cực cao, key-value đơn giản | DynamoDB, Redis |
+| Key-value access rất lớn, query theo key rõ ràng | DynamoDB, Redis |
+
+**Rule of thumb:** chọn data model theo query quan trọng nhất, không chọn theo tên công nghệ. Nếu 90% request là `get_user_profile(user_id)`, document/key-value có thể hợp. Nếu 90% request là "lọc, JOIN, aggregate theo nhiều chiều", relational hoặc analytical database thường hợp hơn.
 
 ---
 

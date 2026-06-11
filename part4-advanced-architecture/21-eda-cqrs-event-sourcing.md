@@ -16,8 +16,27 @@ OrderService ──[OrderPlaced]──→ Message Broker
                                     └──→ AnalyticsService (ghi thống kê)
 ```
 
-**Ưu điểm:** Loose coupling, dễ thêm consumer mới, resilient.
-**Thách thức:** Khó debug, eventual consistency, khó đảm bảo ordering.
+**Ưu điểm:** Loose coupling, dễ thêm consumer mới, giảm phụ thuộc trực tiếp giữa services.
+**Thách thức:** Khó debug, eventual consistency, khó đảm bảo ordering, duplicate messages, poison messages, và schema evolution.
+
+EDA chỉ resilient nếu broker, retry, DLQ, idempotent consumer và observability được làm đúng. Nếu không, lỗi có thể chỉ chuyển từ "API call fail" thành "message kẹt trong queue mà không ai thấy".
+
+**Event design tốt:**
+- Tên event là chuyện đã xảy ra: `OrderPlaced`, `PaymentCaptured`
+- Payload có `event_id`, `occurred_at`, `schema_version`, `correlation_id`
+- Consumer xử lý idempotent vì message có thể được gửi lại
+- Không giả định global ordering nếu broker chỉ đảm bảo ordering trong partition
+
+```
+{
+  "event_id": "uuid",
+  "type": "OrderPlaced",
+  "schema_version": 1,
+  "occurred_at": "2026-06-11T10:00:00Z",
+  "order_id": "ord_123",
+  "customer_id": "cus_456"
+}
+```
 
 ### Khi nào KHÔNG dùng EDA
 
@@ -39,7 +58,7 @@ Client ─── Command (ghi) → Command Handler → Write DB (SQL, normalized
 - Scale read và write độc lập
 - Read model tối ưu riêng (denormalized, pre-aggregated)
 
-**Cost:** Phức tạp hơn, eventual consistency giữa models.
+**Cost:** Phức tạp hơn, eventual consistency giữa models. Người dùng có thể vừa ghi xong nhưng read model chưa cập nhật ngay, nên UI/API phải xử lý trạng thái "đang đồng bộ".
 
 ### Khi nào KHÔNG dùng CQRS
 
@@ -67,13 +86,23 @@ Balance = replay: 0 + 2000 - 500 = 1500
 - Time travel — tái tạo state tại bất kỳ thời điểm nào
 - Multiple read models từ cùng event stream
 
-**Nhược điểm:** Đọc chậm hơn (replay events), schema evolution khó.
+**Nhược điểm:** Đọc chậm hơn nếu replay từ đầu, thường cần snapshot; schema evolution khó; event đã publish gần như không được sửa tùy tiện.
+
+Event trong event sourcing là **fact đã xảy ra**, không phải message kỹ thuật tạm thời. Vì vậy nên đặt tên theo business meaning (`MoneyDeposited`) thay vì CRUD (`AccountUpdated`).
 
 ### Khi nào KHÔNG dùng Event Sourcing
 
 - Domain đơn giản, không cần audit log
 - Team chưa quen với rebuild-from-events pattern
 - Schema evolution phức tạp nếu events thay đổi
+
+### So sánh nhanh
+
+| Pattern | Dùng khi | Cẩn thận |
+|---------|----------|----------|
+| EDA | Muốn decouple services, nhiều consumers | Duplicate, ordering, observability |
+| CQRS | Read/write khác nhau rõ rệt | Read model stale |
+| Event Sourcing | Audit/time-travel là yêu cầu cốt lõi | Snapshot, schema evolution, replay |
 
 ---
 

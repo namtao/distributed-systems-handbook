@@ -80,7 +80,7 @@ class OrderConfirmed:
     items: List[OrderItem]
 
 class Order:
-    def confirm(self) -> List[DomainEvent]:
+    def confirm(self, confirmed_at: datetime) -> List[DomainEvent]:
         if self.status != OrderStatus.PENDING:
             raise InvalidOperationError("Only pending orders can be confirmed")
         self.status = OrderStatus.CONFIRMED
@@ -88,12 +88,12 @@ class Order:
             order_id=self.id,
             customer_id=self.customer_id,
             total_amount=self.total_amount(),
-            confirmed_at=datetime.now(),
+            confirmed_at=confirmed_at,
             items=self.items
         )]
 ```
 
-Domain events được raise bên trong domain → Application layer lắng nghe và dispatch.
+Domain events được raise bên trong domain → Application layer lắng nghe và dispatch. Thời gian hiện tại nên được truyền từ application layer/clock abstraction vào domain thay vì gọi `datetime.now()` trực tiếp, để test dễ và tránh phụ thuộc hạ tầng trong domain model.
 
 ### Repository Pattern
 

@@ -4,7 +4,7 @@
 
 ## 13. Cơ sở dữ liệu: Chọn đúng
 
-> **TL;DR:** SQL phù hợp cho dữ liệu có quan hệ chặt, cần ACID và schema ổn định. NoSQL phù hợp khi cần scale ngang nhanh, schema linh hoạt hoặc access pattern đặc thù. Index là công cụ mạnh nhất để tối ưu query — nhưng index sai còn tệ hơn không có index. Connection pooling là bắt buộc trong production để tránh DB bị quá tải bởi overhead mở/đóng kết nối.
+> **TL;DR:** SQL phù hợp cho dữ liệu có quan hệ chặt, cần ACID và schema ổn định. NoSQL phù hợp khi cần scale ngang theo access pattern rõ, schema linh hoạt hoặc workload đặc thù. Index là một trong các công cụ quan trọng nhất để tối ưu query — nhưng index sai có thể làm write chậm và optimizer không dùng được. Connection pooling gần như bắt buộc trong production để tránh DB bị quá tải bởi overhead mở/đóng kết nối.
 
 ### SQL vs NoSQL
 
@@ -12,15 +12,17 @@
 |---------|-----|-------|
 | Cấu trúc | Bảng, schema cố định | Document/Key-Value/Graph/Column |
 | Quan hệ | JOIN mạnh, foreign key | Hạn chế JOIN |
-| Nhất quán | ACID (mạnh) | BASE (eventual) |
-| Scale ngang | Khó | Dễ |
+| Nhất quán | Thường mạnh trong một database/transaction | Tùy hệ: eventual, tunable, hoặc strong ở phạm vi nhất định |
+| Scale ngang | Có thể khó khi JOIN/transaction nhiều | Thường thiết kế để scale theo access pattern cụ thể |
 | Truy vấn | Phức tạp, linh hoạt | Tối ưu cho access pattern cụ thể |
 | Ví dụ | PostgreSQL, MySQL | MongoDB, Cassandra, Redis |
 
 *Thực tế:* Hệ thống lớn thường dùng cả hai — SQL cho core business data, NoSQL cho cache/session/analytics.
 
-**Khi nào dùng SQL:** Dữ liệu có quan hệ chặt, cần ACID, schema ổn định (ngân hàng, thương mại điện tử).
-**Khi nào dùng NoSQL:** Schema linh hoạt, cần scale ngang nhanh, không cần ACID chặt (mạng xã hội, logging).
+**Khi nào dùng SQL:** Dữ liệu có quan hệ chặt, cần constraint/transaction rõ ràng, query linh hoạt (ngân hàng, thương mại điện tử).
+**Khi nào dùng NoSQL:** Access pattern rõ, cần scale ngang theo key, schema thay đổi nhanh, hoặc workload đặc thù như cache/logging/time-series.
+
+Không nên chọn NoSQL chỉ vì "scale". Nếu dữ liệu cần JOIN nhiều chiều và invariant phức tạp, NoSQL có thể đẩy complexity sang application.
 
 ### Sharding — Tham khảo [Phần 6](../part2-distributed/06-partitioning.md)
 
@@ -36,7 +38,7 @@ Tổng hợp nhanh:
 
 ### Index
 
-**Khi nào tạo index:** Cột trong WHERE/JOIN/ORDER BY, bảng > 100K rows.
+**Khi nào tạo index:** Cột thường xuất hiện trong WHERE/JOIN/ORDER BY, đặc biệt khi query chọn một phần nhỏ của bảng.
 
 **Không nên index:** Cột ít giá trị phân biệt (boolean, status), cột hiếm khi query, bảng nhỏ.
 
@@ -126,8 +128,8 @@ App Server → Pool (10 connections mở sẵn)
            → Khi có request: lấy connection từ pool
            → Khi xong: trả lại pool (không đóng)
 
-PostgreSQL sizing: CPU cores × 2 + disk spindles ≈ connection pool size
-Ví dụ: 4 core server → pool 10-20 connections
+Sizing phụ thuộc workload, CPU, query time và giới hạn database. Bắt đầu nhỏ, đo `active connections`, queue time, CPU/I/O rồi tăng dần.
+Ví dụ: một app server 4 core có thể bắt đầu với pool 10-20 connections, nhưng tổng connections từ mọi app servers không được vượt quá khả năng DB.
 ```
 
 PgBouncer (PostgreSQL): connection pooler phổ biến — một app server có thể share ít connections.

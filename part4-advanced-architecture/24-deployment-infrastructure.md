@@ -4,7 +4,7 @@
 
 ## 24. Deployment & Infrastructure
 
-> **TL;DR:** Chọn deployment strategy phù hợp rủi ro chấp nhận được: Blue-Green cho instant rollback, Canary cho giảm blast radius, Rolling Update khi không có extra infrastructure. Kubernetes chuẩn hóa container orchestration với pods, deployments, services, ingress — luôn set resource limits để tránh noisy neighbor. GitOps biến Git thành source of truth cho cluster state — rollback bằng git revert. Database migrations phải backward-compatible và chạy trong CI/CD trước khi deploy, không phải khi app start.
+> **TL;DR:** Chọn deployment strategy phù hợp rủi ro chấp nhận được: Blue-Green cho rollback nhanh, Canary cho giảm blast radius, Rolling Update khi không có extra infrastructure. Kubernetes chuẩn hóa container orchestration với pods, deployments, services, ingress — cần cấu hình requests/limits hợp lý để tránh noisy neighbor. GitOps biến Git thành source of truth cho cluster state — rollback bằng git revert. Database migrations phải backward-compatible và chạy như bước deploy được kiểm soát, không để nhiều app pods tự chạy race nhau khi start.
 
 ### Deployment Patterns
 
@@ -14,7 +14,7 @@ Traffic: 100% → [Blue (v1)]    [Green (v2)] — idle
 Deploy:  test Green
 Switch:  Traffic: 0% Blue → 100% Green
 ```
-- Instant rollback: switch lại Blue
+- Rollback nhanh: switch traffic lại Blue nếu database/schema vẫn compatible
 - Cost: chạy 2 environments song song
 
 **Canary:**
@@ -68,7 +68,7 @@ K8s Cluster:
 - **PersistentVolumeClaim (PVC):** Request storage cho stateful workloads
 - **HorizontalPodAutoscaler (HPA):** Tự động scale pods dựa trên CPU/memory/custom metrics
 
-**Resource Limits — Quan trọng trong production:**
+**Resource Requests/Limits — Quan trọng trong production:**
 ```yaml
 resources:
   requests:        # Kubernetes dùng để schedule pod lên node phù hợp
@@ -78,7 +78,7 @@ resources:
     cpu: "500m"    # CPU throttled nếu vượt, không bị kill
     memory: "512Mi"
 ```
-→ Không set limits → 1 pod OOM có thể chiếm toàn bộ node → các pods khác die.
+→ Không set requests/limits hợp lý → scheduler khó phân bổ tài nguyên, một pod lỗi có thể gây ảnh hưởng pod khác. Với memory, limit giúp chặn pod chiếm quá nhiều RAM nhưng có thể gây OOMKilled; với CPU, limit quá thấp có thể tạo throttling và làm latency xấu. Cần đo workload để đặt số phù hợp.
 
 **Kubernetes Networking:**
 ```

@@ -59,16 +59,15 @@ Consensus (Raft/Paxos) tốn kém: thêm latency, complexity, có thể block wr
 
 ```
 Không cần consensus:
-├── Single-region deployment → PostgreSQL HA đủ rồi
 ├── Stateless services → bất kỳ node nào đều giống nhau
 ├── Cache (Redis) → eventual consistency OK
-└── Log aggregation → at-least-once đủ rồi
+├── Log aggregation → at-least-once đủ rồi
+└── Unique ID generation có thể dùng UUID/ULID/Snowflake với worker-id được cấp phát an toàn
 
 Cần consensus:
 ├── Database leader election (primary xác định)
 ├── Distributed lock (chỉ 1 node được làm gì đó)
-├── Config management (tất cả nodes cùng config)
-└── Unique ID generation (tránh collision)
+└── Config management quan trọng (tất cả nodes cùng config/version)
 ```
 
 ### etcd vs ZooKeeper
@@ -78,11 +77,11 @@ Cần consensus:
 | Protocol | Raft | ZAB (Zookeeper Atomic Broadcast) |
 | API | gRPC + REST | Custom TCP |
 | Dùng trong | Kubernetes | Kafka, Hadoop, Hive |
-| Watch semantics | Long-poll HTTP | Push |
-| Performance | ~10K writes/s | ~5K writes/s |
-| Operational | Đơn giản hơn | Phức tạp hơn |
+| Watch semantics | gRPC streaming watch | One-shot watch notification, client thường phải đăng ký lại |
+| Performance | Phụ thuộc fsync, quorum, payload, hardware | Phụ thuộc fsync, quorum, payload, hardware |
+| Operational | Thường gọn trong cloud-native/Kubernetes | Phổ biến trong stack Hadoop/Kafka cũ |
 
-**Rule:** Dự án mới → etcd. Đã có ZooKeeper trong stack (Kafka) → dùng tiếp ZooKeeper.
+**Rule thực dụng:** Nếu đang ở Kubernetes/cloud-native và cần coordination nhỏ gọn, etcd thường hợp. Nếu stack đã phụ thuộc ZooKeeper và team vận hành tốt, không cần đổi chỉ vì công nghệ mới hơn.
 
 ### Đọc thêm
 

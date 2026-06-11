@@ -29,6 +29,7 @@ cart:{user123}:meta
 - Redis Cluster không hỗ trợ transaction multi-key trên nhiều slots.
 - Replica chủ yếu tăng availability, không thay thế persistent database.
 - Khi resharding/failover, client phải hiểu redirect `MOVED`/`ASK`.
+- Hot key vẫn có thể làm một shard quá tải dù dữ liệu phân bố đều.
 
 ### Cache Stampede (Thundering Herd)
 
@@ -41,6 +42,17 @@ Key hết hạn → 1,000 requests cùng lúc thấy cache miss
 
 **Cache consistency:** Cache thường là derived data, không phải source of truth. Với dữ liệu critical như balance/payment state, ưu tiên đọc từ DB hoặc dùng cache chỉ cho non-critical projection.
 
+### Cache invalidation strategies
+
+| Cách | Dùng khi | Trade-off |
+|------|----------|-----------|
+| TTL | Data stale ngắn hạn chấp nhận được | Có thể stale đến hết TTL |
+| Delete-on-write | App ghi DB xong xóa cache | Race condition nếu concurrent read/write |
+| Write-through | Ghi DB và cache cùng write path | Write chậm hơn, logic phức tạp hơn |
+| Versioned key | Deploy/data version mới tạo key mới | Tốn memory hơn |
+
+Với cache, câu hỏi quan trọng không phải "có cache không", mà là: stale bao lâu thì chấp nhận được, và khi cache sai thì source of truth ở đâu?
+
 ### Unique ID Generation
 
 **UUID v4:** 128-bit random. Globally unique nhưng không sortable, lớn.
@@ -51,6 +63,8 @@ Key hết hạn → 1,000 requests cùng lúc thấy cache miss
 - Vấn đề: phụ thuộc clock (clock skew gây vấn đề)
 
 **ULID:** 128-bit, sortable, URL-safe, monotonically increasing trong cùng millisecond.
+
+Không phải ID sortable nào cũng đảm bảo ordering nghiệp vụ. Snowflake/ULID chỉ sắp xếp gần theo thời gian tạo ID; nếu nhiều region, clock skew hoặc retry, ordering chính xác trong một stream/chat vẫn nên dùng sequence theo aggregate/conversation.
 
 | Cách tạo ID | Dùng khi | Trade-off |
 |-------------|----------|-----------|
@@ -63,6 +77,16 @@ Key hết hạn → 1,000 requests cùng lúc thấy cache miss
 - Detect clock rollback và tạm dừng phát ID nếu lệch nhỏ.
 - Gắn worker ID duy nhất qua config/coordination service.
 - Monitor duplicate ID và clock drift như production signal.
+
+### Chọn ID nào?
+
+| Requirement | Gợi ý |
+|-------------|-------|
+| Đơn giản, single DB primary | Auto-increment |
+| Distributed, không cần sort | UUID v4 |
+| URL-friendly, sort gần theo thời gian | ULID |
+| 64-bit, throughput cao, sort theo thời gian | Snowflake |
+| Cần ordering tuyệt đối trong một entity | Sequence per entity/stream |
 
 ### Đọc thêm
 

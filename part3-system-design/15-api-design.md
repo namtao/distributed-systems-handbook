@@ -13,8 +13,10 @@
 | GET | Đọc dữ liệu | ✅ |
 | POST | Tạo mới | ❌ |
 | PUT | Cập nhật toàn bộ | ✅ |
-| PATCH | Cập nhật một phần | ❌ (thường) |
+| PATCH | Cập nhật một phần | Tùy thiết kế |
 | DELETE | Xóa | ✅ |
+
+Idempotent nghĩa là **hiệu ứng trên server** giống nhau khi gọi lặp lại, không có nghĩa response luôn giống nhau. `DELETE /users/1` gọi lần đầu có thể trả `204`, lần sau có thể trả `404`, nhưng user vẫn bị xóa như cũ.
 
 ### RESTful vs gRPC
 
@@ -22,7 +24,7 @@
 |-|------|------|
 | Protocol | HTTP/1.1 + JSON | HTTP/2 + Protobuf |
 | Readability | ✅ Human-readable | ❌ Binary |
-| Performance | Trung bình | ✅ Cao (nhỏ hơn, nhanh hơn) |
+| Performance | Đủ tốt cho public API, dễ debug | Thường tốt hơn cho internal RPC nhờ binary + HTTP/2 |
 | Browser support | ✅ Native | Cần proxy |
 | Schema | Không bắt buộc | ✅ Bắt buộc (type-safe) |
 | Streaming | ❌ | ✅ Bidirectional |
@@ -97,6 +99,7 @@ Accept-Version: v2
 - Chỉ tạo version mới khi breaking change (xóa field, đổi type)
 - Maintain ≥2 versions cùng lúc cho clients migrate
 - Thông báo deprecation ít nhất 6 tháng trước sunset
+- Thêm field mới thường không cần version mới nếu client cũ bỏ qua field lạ
 
 ---
 

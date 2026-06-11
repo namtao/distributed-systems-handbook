@@ -40,7 +40,7 @@ Browser cache → CDN cache → Reverse proxy (Nginx) → App cache (Redis) → 
 | Chiến lược | Cách hoạt động | Phù hợp |
 |-----------|---------------|---------|
 | **Cache-Aside** (Lazy) | Miss → query DB → store cache | Phổ biến nhất, đọc nhiều |
-| **Write-Through** | Ghi đồng thời DB và cache | Cần data luôn mới |
+| **Write-Through** | Ghi DB và cache trong cùng write path | Muốn cache được cập nhật ngay sau write |
 | **Write-Back** | Ghi cache trước, DB theo batch | Ghi rất nhiều, chấp nhận risk |
 | **Refresh-Ahead** | Tự làm mới trước khi expire | Predictable traffic |
 
@@ -48,8 +48,8 @@ Browser cache → CDN cache → Reverse proxy (Nginx) → App cache (Redis) → 
 
 **Khi nào KHÔNG nên dùng Cache:**
 ```
-❌ Data thay đổi liên tục (real-time inventory, live stock prices)
-   → Cache TTL bất kỳ đều tạo stale data không chấp nhận được
+❌ Data thay đổi liên tục và yêu cầu chính xác tuyệt đối (real-time inventory trước thanh toán)
+   → Cache TTL bất kỳ đều có thể tạo stale data không chấp nhận được
 
 ❌ Data mang tính cá nhân + thay đổi thường xuyên (session state)
    → Dùng Redis trực tiếp làm data store, không phải cache layer
@@ -79,7 +79,7 @@ Browser cache → CDN cache → Reverse proxy (Nginx) → App cache (Redis) → 
 | Hệ thống | Đặc điểm | Dùng cho |
 |---------|---------|---------|
 | **RabbitMQ** | Reliability cao, routing linh hoạt | Task queue, background jobs |
-| **Apache Kafka** | Throughput cực cao, lưu lịch sử, replay | Event streaming, CDC, analytics |
+| **Apache Kafka** | Throughput cao, lưu lịch sử, replay | Event streaming, CDC, analytics |
 | **AWS SQS** | Managed, dễ dùng | Cloud-native, serverless |
 
 **Backpressure:** Consumer chậm hơn producer → queue đầy → hệ thống nghẹt. Giải pháp: giới hạn producer hoặc tăng consumers.
@@ -105,7 +105,7 @@ def get_data(key):
         return value
 
     # Acquire lock
-    if cache.setnx(f"lock:{key}", "1", ex=5):
+    if cache.set(f"lock:{key}", "1", nx=True, ex=5):
         try:
             value = db.query(key)
             cache.set(key, value, ex=3600)

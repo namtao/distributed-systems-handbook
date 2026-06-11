@@ -12,6 +12,8 @@
 - **Backward:** Code mới đọc được data do code cũ ghi
 - **Forward:** Code cũ đọc được data do code mới ghi
 
+Trong hệ thống phân tán, compatibility quan trọng vì bạn hiếm khi nâng cấp tất cả mọi nơi cùng một lúc. Có thể cùng lúc tồn tại app v1, app v2, consumer cũ trong queue, mobile app chưa update, và dữ liệu cũ nằm trong database nhiều năm.
+
 ### Các format phổ biến
 
 **JSON:** Human-readable, phổ biến nhưng verbose và có gotchas (số lớn bị mất precision).
@@ -19,23 +21,29 @@
 **Protocol Buffers (Protobuf — Google):**
 ```protobuf
 message Person {
-  required string user_name       = 1;  ← field numbers, không phải names
+  string user_name                = 1;  ← field numbers, không phải names
   optional int64  favorite_number = 2;
   repeated string interests       = 3;
 }
 ```
 - Binary → 3-10x nhỏ hơn JSON
-- Field numbers: thêm field mới = thêm number mới → backward/forward compatible
+- Field numbers là identity thật của field; đổi tên field thường không phá binary compatibility, nhưng đổi number/type có thể phá
 - Dùng cho: internal microservices, gRPC
 
-**Apache Avro:** Compact nhất, không có field numbers trong binary — schema phải được biết khi decode.
+**Apache Avro:** Binary compact, không có field numbers trong từng record — schema phải được biết khi decode.
 - Dùng cho: Kafka, Hadoop (nhiều records cùng schema)
 
 | Format | Readable | Size | Schema | Dùng khi |
 |--------|---------|------|--------|---------|
 | JSON | ✅ | Lớn | Không bắt buộc | Public API, config |
 | Protobuf | ❌ | Nhỏ | Bắt buộc | Internal services, gRPC |
-| Avro | ❌ | Nhỏ nhất | Bắt buộc | Kafka, analytics |
+| Avro | ❌ | Nhỏ | Bắt buộc | Kafka, analytics |
+
+**Rule quan trọng với schema evolution:**
+- Chỉ thêm field mới nếu reader cũ có thể bỏ qua hoặc reader mới có default khi đọc dữ liệu cũ
+- Không tái sử dụng field number trong Protobuf, kể cả field cũ đã xóa
+- Không đổi meaning của field cũ; nếu meaning đổi, tạo field mới
+- Với enum, cần xử lý unknown value vì producer mới có thể gửi value mà consumer cũ chưa biết
 
 ### Avro Schema Evolution — Writer vs Reader
 
@@ -67,7 +75,7 @@ Kịch bản rolling deployment (deploy dần dần):
   v2 server: READ data cũ (không có new fields) → phải handle gracefully!
 
 → Cả backward và forward compatibility đều quan trọng
-→ Không bao giờ được xóa field đột ngột
+→ Không xóa field đột ngột khi còn code cũ hoặc data cũ cần đọc
 → Nên thêm field với DEFAULT value trước
 ```
 
@@ -80,7 +88,7 @@ Rolling deploy: Service A v1 gọi Service B v2 → backward compat
                 Service A v2 gọi Service B v1 → forward compat
 
 Microservices thực tế: không phải tất cả services update cùng lúc
-→ Phải maintain API compatibility ít nhất 1-2 versions trước
+→ Phải maintain API compatibility trong khoảng thời gian đủ dài để các client/consumer cũ được nâng cấp an toàn
 ```
 
 **3. Dataflow qua Message Queues (Kafka, RabbitMQ):**

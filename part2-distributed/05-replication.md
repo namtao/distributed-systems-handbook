@@ -6,7 +6,7 @@
 
 > **TL;DR:** Replication giữ nhiều bản sao dữ liệu trên nhiều nodes để giảm latency, tăng availability và read throughput. Ba mô hình chính là single-leader (phổ biến nhất), multi-leader (cho multi-datacenter), và leaderless (Dynamo-style). Replication lag là nguồn gốc của nhiều vấn đề stale read. Conflict resolution trong multi-leader/leaderless cần chiến lược rõ ràng: LWW, merge, hoặc CRDT.
 
-**Tại sao cần:** Giảm latency (replica gần user), tăng availability (node chết thì node khác phục vụ), tăng read throughput.
+**Tại sao cần:** Giảm latency (replica gần user), tăng availability (node chết thì node khác phục vụ), tăng read throughput. Đổi lại, hệ thống phải xử lý replication lag, failover, và conflict khi nhiều nơi có thể ghi.
 
 ### Single-Leader Replication (Phổ biến nhất)
 
@@ -42,7 +42,7 @@ Read 1 từ Follower A: thấy comment (đã sync) ✅
 Read 2 từ Follower B: không thấy comment (chưa sync) ✗
 → "Time travel ngược" — thấy data cũ hơn lần trước!
 ```
-*Fix:* User luôn đọc từ cùng 1 replica (hash user_id → replica).
+*Fix:* Route cùng một user đến cùng replica trong một khoảng thời gian (hash user_id → replica), hoặc dùng session token/version để tránh đọc lùi.
 
 **3. Consistent Prefix Reads**
 ```
@@ -81,12 +81,14 @@ n = tổng replicas
 w = số nodes phải ACK write
 r = số nodes phải respond read
 
-Consistency đảm bảo khi: w + r > n
+Điều kiện thường dùng: w + r > n
 
 Ví dụ n=3, w=2, r=2:
 → Tập write nodes và read nodes LUÔN có ít nhất 1 node chung
-→ Reads LUÔN thấy được data mới nhất từ node đó
+→ Read có cơ hội thấy version mới nhất từ node chung
 ```
+
+Điểm cần cẩn thận: `w + r > n` chỉ là điều kiện quorum overlap. Để read thật sự trả về dữ liệu mới nhất, hệ thống còn phải đọc version/timestamp/vector clock từ các replicas, chọn version mới nhất đúng cách, và không dùng sloppy quorum làm mất overlap với "home replicas". Concurrent writes vẫn có thể tạo conflict cần resolve.
 
 **Read repair:** Khi read, nếu phát hiện node có data cũ → tự động ghi lại version mới.
 
@@ -105,7 +107,7 @@ Sau O(log N) rounds → toàn bộ cluster biết thông tin
 **Đặc điểm:**
 - **Fault tolerant:** Không cần coordinator — node chết không block cluster
 - **Scalable:** Mỗi node chỉ nói chuyện với vài nodes → không O(N²) messages
-- **Eventual:** Không đảm bảo instant consistency, nhưng converges nhanh
+- **Eventual:** Không đảm bảo instant consistency; nếu không có writes mới và anti-entropy/read repair chạy thành công, các replicas sẽ dần hội tụ
 
 **Dùng trong:** Cassandra (cluster membership, failure detection), Redis Cluster (node discovery), Consul (service catalog), Bitcoin (transaction broadcast).
 
@@ -175,8 +177,8 @@ Merge: cả hai inserts đều được giữ
 
 Kết quả: "hi!" hoặc "h!i" (tùy tie-breaking rule, nhưng mọi node đồng thuận)
 ```
-→ Dùng trong: Google Docs, Figma, Notion collaborative editing.
-→ Các algorithm: Logoot, LSEQ, RGA.
+→ Dùng trong collaborative editing. Một số hệ thống dùng CRDT, một số dùng Operational Transformation (OT) hoặc thuật toán riêng; điểm chung là phải giữ được các chỉnh sửa concurrent thay vì ghi đè mù.
+→ Các algorithm CRDT tiêu biểu: Logoot, LSEQ, RGA.
 
 | CRDT Type | Dùng cho | Trade-off |
 |-----------|---------|-----------|

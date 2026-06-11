@@ -25,7 +25,9 @@ All Data → [Kafka] → [Stream Processor (Flink)] → [Serving DB]
               ↑ replay từ đầu khi cần "batch" reprocessing
 ```
 
-**Ưu điểm:** 1 codebase, đơn giản hơn. Phù hợp khi Kafka đủ mạnh.
+**Ưu điểm:** 1 codebase, ít nguy cơ batch logic và stream logic lệch nhau. Phù hợp khi event log giữ được dữ liệu đủ lâu và stream processor có thể replay với tốc độ chấp nhận được.
+
+**Cẩn thận:** Kappa không miễn phí. Replay nhiều tháng dữ liệu có thể tốn thời gian/chi phí lớn; schema evolution và external side effects vẫn phải xử lý cẩn thận.
 
 ### Data Warehouse vs Data Lake vs Lakehouse
 
@@ -35,6 +37,24 @@ All Data → [Kafka] → [Stream Processor (Flink)] → [Serving DB]
 | Schema | Schema-on-write | Schema-on-read | Schema-on-read + indexes |
 | Users | BI analysts | Data scientists | Cả hai |
 | Ví dụ | Redshift, BigQuery | S3, HDFS | Delta Lake, Iceberg |
+
+### Data lifecycle: raw → cleaned → served
+
+Một data platform thường không chỉ có một bảng cuối cùng. Dữ liệu đi qua nhiều tầng:
+
+```
+Raw/Bronze:
+  Dữ liệu gốc từ app logs, CDC, event stream
+  Ít transform, giữ để audit/reprocess
+
+Cleaned/Silver:
+  Parse schema, loại record lỗi, chuẩn hóa timezone/currency/user_id
+
+Served/Gold:
+  Bảng aggregate phục vụ BI, dashboard, ML features
+```
+
+Giữ raw data giúp rebuild khi logic sai, nhưng raw data cũng cần retention, access control và masking PII.
 
 ### Batch vs Stream Processing
 
@@ -50,7 +70,19 @@ Input → [Map: emit (key,value)] → [Shuffle: group by key] → [Reduce: aggre
 ```
 *Fault tolerant:* Mỗi step đọc/ghi HDFS → stateless → safe to retry.
 
-**Apache Spark:** Intermediate data trong **memory** thay vì disk → 10-100x nhanh hơn MapReduce.
+**Apache Spark:** Có thể giữ intermediate data trong **memory** thay vì ghi từng bước ra disk như MapReduce, nên thường nhanh hơn cho pipeline lặp lại hoặc nhiều stage. Mức nhanh hơn phụ thuộc dữ liệu, shuffle, memory và storage backend.
+
+### Chọn kiến trúc nào?
+
+| Tình huống | Gợi ý |
+|-----------|-------|
+| Báo cáo ngày, latency tính bằng giờ | Batch + Warehouse |
+| Dashboard gần realtime, latency vài giây | Stream processing |
+| Cần replay event để sửa logic tính toán | Kafka/Flink hoặc Kappa-style |
+| Team nhỏ, dữ liệu chưa quá lớn | Bắt đầu với warehouse + batch đơn giản |
+| Data science cần raw files linh hoạt | Data Lake/Lakehouse |
+
+Rule thực dụng: bắt đầu từ latency requirement và team capacity. Lambda/Kappa nghe hay, nhưng nếu business chỉ cần báo cáo ngày thì batch pipeline đơn giản thường dễ vận hành hơn.
 
 ---
 

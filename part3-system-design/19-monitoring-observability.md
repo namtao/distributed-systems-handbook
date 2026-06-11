@@ -46,6 +46,21 @@ Request abc-123:
 - Alert khi **tỉ lệ lỗi** vượt ngưỡng, không phải mỗi lỗi đơn lẻ
 - Dùng **P95/P99**, không dùng average
 - Tránh alert fatigue: quá nhiều noise → team bỏ qua tất cả
+- Alert theo **symptom người dùng thấy** trước, cause-level alert để debug sau
+
+Ví dụ tốt:
+```
+Checkout success rate < 99% trong 10 phút
+P99 latency /api/orders > 1s trong 15 phút
+Consumer lag payment-events > 5 phút
+```
+
+Ví dụ dễ noise:
+```
+CPU > 80% trong 1 phút
+Một request đơn lẻ trả 500
+Một pod restart nhưng service vẫn healthy
+```
 
 **SLO, SLA, SLI — ba khái niệm liên quan:**
 ```
@@ -82,6 +97,8 @@ Quy trình:
 3. Observe: rollback ngay nếu metrics xấu
 4. Phân tích kết quả → fix điểm yếu tìm được
 ```
+
+Không bắt đầu chaos engineering bằng cách phá production ngẫu nhiên. Trước đó cần monitoring, rollback, owner rõ ràng, blast radius nhỏ, và stop condition cụ thể.
 
 ---
 

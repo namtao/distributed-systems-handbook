@@ -28,6 +28,14 @@
 
 **Đừng chỉ nhìn average:** P95/P99 quan trọng hơn mean latency vì user thật thường gặp tail latency khi cache miss, GC pause, lock contention, hoặc downstream chậm. Một service có average 50ms nhưng P99 2s vẫn tạo trải nghiệm tệ.
 
+**Golden Signals (SRE):**
+- **Latency:** request mất bao lâu?
+- **Traffic:** hệ thống đang nhận bao nhiêu request?
+- **Errors:** bao nhiêu request thất bại hoặc trả sai?
+- **Saturation:** tài nguyên còn dư không, hay queue/thread/CPU đã đầy?
+
+**USE method cho resource:** với CPU, memory, disk, network hãy nhìn Utilization, Saturation, Errors. CPU 70% chưa chắc xấu; queue đầy và request timeout mới là tín hiệu đáng lo.
+
 **Ví dụ SLI/SLO đơn giản:**
 | User journey | SLI | SLO gợi ý |
 |--------------|-----|----------|
@@ -61,6 +69,8 @@ User (Browser/App)
 - **Cache (Redis):** Tốc độ RAM, tránh query DB mỗi lần
 - **CDN:** Static assets từ edge server gần user
 - **Message Queue:** Giao tiếp bất đồng bộ, smooth spikes
+
+Không phải hệ thống nào cũng cần đủ mọi thành phần ngay từ đầu. Một app nhỏ có thể bắt đầu với app server + database; cache, queue, replica, CDN được thêm khi có bottleneck hoặc requirement rõ.
 
 ### Failure Modes cần nghĩ ngay từ đầu
 

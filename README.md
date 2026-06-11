@@ -10,7 +10,7 @@ Tài liệu này trả lời câu hỏi mà nhiều engineer gặp phải: *"Tô
 
 **Phạm vi bao phủ:**
 - **Database internals** — Storage engine, index, transaction, isolation: hiểu để chọn đúng và debug được khi hệ thống chậm
-- **Distributed systems** — Replication, sharding, consensus, consistency: hiểu để thiết kế hệ thống không mất data và không downtime
+- **Distributed systems** — Replication, sharding, consensus, consistency: hiểu để giảm rủi ro mất data, downtime và split-brain bằng trade-off rõ ràng
 - **System design** — Áp dụng lý thuyết vào bài toán thực tế: URL shortener, Twitter timeline, Chat, Payment, Notification
 - **Architecture patterns** — Microservices, EDA, CQRS, DDD, Saga: khi nào áp dụng, khi nào không
 
@@ -147,7 +147,7 @@ Giai đoạn 5 (Phần V):   Topics chuyên sâu & Interview Prep
 Cần ACID transactions (ngân hàng, payments)?     → PostgreSQL / MySQL
 Schema thay đổi, documents tự chứa?              → MongoDB
 Key-value, cần tốc độ RAM?                       → Redis
-Write-heavy, scale horizontal cực đại?           → Cassandra
+Write-heavy, scale ngang theo key rõ ràng?       → Cassandra
 Nhiều mối quan hệ phức tạp?                      → Neo4j
 Full-text search?                                → Elasticsearch
 Time-series (metrics, IoT)?                      → InfluxDB / TimescaleDB
