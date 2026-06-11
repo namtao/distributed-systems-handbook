@@ -4,155 +4,236 @@
 
 ## 7. Transactions & Isolation
 
-> **TL;DR:** Transaction nhóm nhiều thao tác thành một đơn vị all-or-nothing, đảm bảo ACID. Isolation level quyết định mức độ các transactions đồng thời cô lập nhau — từ Read Uncommitted (yếu nhất, gần như không ai dùng) đến Serializable (mạnh nhất). Race conditions nguy hiểm nhất là Write Skew: Snapshot Isolation vẫn có thể sai, còn Serializable hoặc constraint/lock được thiết kế đúng mới chặn được. PostgreSQL hiện đại dùng SSI (Serializable Snapshot Isolation) để đạt Serializable mà không block reads trong trường hợp thông thường.
+> **TL;DR:** Transaction gom nhiều thao tác thành một đơn vị commit/rollback. ACID giúp hệ thống giữ dữ liệu bền và tránh một phần lỗi concurrency, nhưng isolation level quyết định chính xác transaction này thấy gì từ transaction khác. Read Committed đủ cho nhiều CRUD thông thường. Snapshot Isolation/Repeatable Read giúp đọc ổn định hơn nhưng vẫn có thể gặp write skew. Serializable là mức dễ reason nhất về correctness, nhưng có thể tốn chi phí hơn và cần retry khi conflict.
 
-### Transaction là gì?
+Transaction không làm business logic tự đúng. Nó chỉ cung cấp cơ chế để nhiều thao tác dữ liệu được thực thi trong một phạm vi có quy tắc rõ.
 
-Nhóm các thao tác được thực hiện như **một đơn vị duy nhất — tất cả thành công hoặc tất cả thất bại**.
+### Ví dụ cơ bản
 
-**Ví dụ chuyển tiền:**
+Chuyển tiền cần hai update cùng thành công hoặc cùng rollback.
+
 ```sql
-BEGIN TRANSACTION;
-  UPDATE accounts SET balance = balance - 100000 WHERE id = 'A';
-  UPDATE accounts SET balance = balance + 100000 WHERE id = 'B';
+BEGIN;
+UPDATE accounts SET balance = balance - 100000 WHERE id = 'A';
+UPDATE accounts SET balance = balance + 100000 WHERE id = 'B';
 COMMIT;
 ```
-Nếu crash sau UPDATE A nhưng trước UPDATE B → không có transaction: tiền biến mất! Với transaction: rollback về trạng thái ban đầu.
+
+Nếu crash sau khi trừ tài khoản A nhưng trước khi cộng tài khoản B, hệ thống không được để tiền biến mất. Transaction giúp database rollback hoặc recover về trạng thái đã commit hợp lệ.
 
 ### ACID
 
-| Chữ | Tên | Nghĩa |
-|-----|-----|-------|
-| **A** | Atomicity | All or nothing — tất cả thành công hoặc tất cả rollback |
-| **C** | Consistency | Đây là trách nhiệm của APPLICATION (check business rules) |
-| **I** | Isolation | Transactions đồng thời không thấy "công việc dở" của nhau |
-| **D** | Durability | Sau khi commit, data không mất dù crash ngay sau đó |
+| Chữ | Nghĩa | Điểm cần hiểu đúng |
+|-----|------|--------------------|
+| **Atomicity** | All-or-nothing | Không có trạng thái commit nửa vời |
+| **Consistency** | Giữ invariant hợp lệ | Database enforce constraint; application vẫn phải định nghĩa rule nghiệp vụ |
+| **Isolation** | Transaction đồng thời không phá nhau theo mức đã chọn | Đây là phần dễ gây bug nhất |
+| **Durability** | Commit rồi thì không mất khi crash thông thường | Thường dựa vào WAL/redo log/replication tùy hệ |
 
-### Isolation Levels (từ yếu → mạnh)
+Từ "Consistency" trong ACID khác với "Consistency" trong CAP. ACID consistency là giữ invariant dữ liệu; CAP consistency thường nói tới linearizability.
 
-**Read Uncommitted:** Đọc được data chưa commit. **Dirty read.** Gần như không ai dùng.
+### Isolation Levels
 
-**Read Committed (mặc định PostgreSQL, Oracle):**
+Tên isolation level có thể khác nhau giữa database. Đừng chỉ đọc tên; hãy đọc behavior của database cụ thể.
+
+| Level | Chặn được | Vẫn có thể gặp | Ghi chú |
+|-------|-----------|----------------|---------|
+| **Read Uncommitted** | Ít nhất | Dirty read | Hiếm khi nên dùng |
+| **Read Committed** | Dirty read | Non-repeatable read, phantom, write skew | Mặc định của PostgreSQL/Oracle |
+| **Repeatable Read / Snapshot Isolation** | Non-repeatable read trong transaction | Write skew trong nhiều hệ | MySQL InnoDB `REPEATABLE READ` không giống hệt PostgreSQL |
+| **Serializable** | Các anomaly như chạy song song sai thứ tự | Transaction abort/retry khi conflict | Dễ reason nhất về correctness |
+
+### Read Committed
+
+Mỗi statement chỉ thấy dữ liệu đã commit tại thời điểm statement đó bắt đầu.
+
 ```
-T1: UPDATE balance = 500 (chưa commit)
-T2: SELECT balance → 200 (giá trị đã commit cũ)   ✅ không dirty read
+T1: UPDATE balance = 500 nhưng chưa commit
+T2: SELECT balance -> thấy giá trị cũ đã commit
 T1: COMMIT
-T2: SELECT balance → 500 (lần đọc này thấy giá trị mới)
-```
-Vẫn có: Non-repeatable reads (cùng query 2 lần ra 2 kết quả trong 1 transaction).
-
-**Snapshot Isolation / Repeatable Read (mặc định MySQL InnoDB):**
-Transaction thấy snapshot nhất quán tại thời điểm bắt đầu — mọi lần đọc trong cùng transaction đều thấy cùng dữ liệu.
-
-*Implement bằng MVCC (Multi-Version Concurrency Control):* DB giữ nhiều versions của mỗi row, đánh dấu bằng transaction ID. Mỗi transaction chỉ thấy versions đã commit trước khi nó bắt đầu.
-
-**Serializable (mạnh nhất):** Kết quả tương đương một thứ tự chạy tuần tự nào đó. Đây là mức isolation dễ reason nhất về correctness, nhưng có thể tốn chi phí hơn hoặc phải retry nhiều hơn khi conflict cao.
-
-### Khi nào chọn Isolation Level nào?
-
-| Use case | Level | Lý do |
-|---------|-------|-------|
-| Inventory decrement 1 SKU | Read Committed + atomic conditional update, hoặc lock row | `UPDATE ... SET stock = stock - 1 WHERE stock > 0` tránh lost update |
-| Inventory/reservation nhiều điều kiện | Serializable hoặc explicit locks/constraints | Tránh oversell/write skew trên nhiều rows |
-| Bank transfer | Serializable hoặc lock/constraint rất rõ | Sai lệch tiền là thảm họa |
-| Social feed reads | Read Committed | Default đủ tốt |
-| Report generation | Repeatable Read | Nhất quán trong 1 query lớn |
-
-**Rule of thumb:** Bắt đầu với Read Committed (PostgreSQL default). Nâng lên Serializable khi có write skew risk. Tránh Read Uncommitted.
-
-### Race Conditions cần biết
-
-**Lost Update:**
-```
-T1: READ balance=100
-T2: READ balance=100
-T1: WRITE balance = 100 + 50 = 150
-T2: WRITE balance = 100 + 30 = 130   ← T1's +50 bị MẤT!
-```
-*Fix:* Atomic operations (`UPDATE SET balance = balance + 50`), `SELECT FOR UPDATE`, compare-and-set.
-
-**Write Skew (khó hơn):**
-```
-Business rule: Luôn có ≥1 bác sĩ on-call.
-
-T1 (Alice): SELECT count(on_call=true) = 2 → OK
-T2 (Bob):   SELECT count(on_call=true) = 2 → OK
-T1: UPDATE alice.on_call = false
-T2: UPDATE bob.on_call  = false
-Kết quả: không ai on-call!
-```
-Alice và Bob ghi vào **objects khác nhau** nên lock từng row bác sĩ có thể không đủ nếu không lock đúng phạm vi điều kiện. Cách tổng quát ở mức database isolation là **Serializable**. Cách khác là thiết kế constraint/materialized row hoặc explicit lock đại diện cho invariant "luôn có ít nhất một bác sĩ on-call".
-
-Pattern write skew:
-1. SELECT để kiểm tra điều kiện
-2. Quyết định dựa vào kết quả SELECT
-3. INSERT/UPDATE/DELETE
-
-Các ví dụ: đặt phòng (double-booking), username unique, trò chơi nhiều người cùng vị trí.
-
-### Cách implement Serializability
-
-**2PL — Two-Phase Locking (Cách truyền thống):**
-
-Đây là cách truyền thống để đạt serializability trong nhiều hệ quản trị database: lock trước khi đọc/ghi, giữ lock đến cuối transaction. PostgreSQL hiện đại không dùng 2PL làm cơ chế Serializable chính; nó dùng SSI. MySQL InnoDB dùng MVCC kết hợp locking/next-key locks cho nhiều trường hợp.
-
-```
-Phase 1 (Expanding): Acquire locks
-  - Muốn READ row X → acquire shared lock (S-lock)
-  - Muốn WRITE row X → acquire exclusive lock (X-lock)
-  - S-lock: nhiều transactions có thể hold cùng lúc
-  - X-lock: chỉ 1 transaction được hold, block tất cả S-lock và X-lock khác
-
-Phase 2 (Shrinking): Release locks — chỉ sau COMMIT/ROLLBACK
+T2: SELECT balance -> có thể thấy 500
 ```
 
-**Hệ quả của 2PL:**
-```
-T1 đang read X (S-lock)
-T2 muốn write X → phải CHỜ T1 commit/rollback → ...
+Read Committed chặn dirty read, nhưng cùng một transaction có thể đọc cùng một row hai lần ra hai kết quả nếu transaction khác commit ở giữa.
 
-T1 đang write X (X-lock)
-T2 muốn read X → phải CHỜ T1 commit/rollback → ...
-```
-→ **Deadlock** có thể xảy ra: T1 giữ X-lock trên A, chờ B. T2 giữ X-lock trên B, chờ A.
-→ DB phát hiện deadlock → abort 1 transaction → retry.
+**Hợp khi:**
 
-**Predicate Locks:** Lock không phải một row cụ thể mà là một điều kiện query:
+- CRUD thông thường.
+- Query ngắn.
+- Logic ghi dùng atomic update hoặc constraint rõ.
+
+### Snapshot Isolation / Repeatable Read
+
+Transaction đọc từ một snapshot nhất quán.
+
+```
+T1 bắt đầu khi balance = 100
+T2 update balance = 200 và commit
+T1 đọc lại balance -> vẫn thấy 100 trong snapshot của T1
+```
+
+Database thường implement bằng MVCC: giữ nhiều version của row, transaction chỉ thấy version phù hợp với snapshot của nó.
+
+Snapshot giúp report hoặc workflow đọc nhiều lần ổn định hơn, nhưng không tự chặn mọi race condition.
+
+### Serializable
+
+Serializable đảm bảo kết quả tương đương một thứ tự chạy tuần tự nào đó của các transaction.
+
+Điểm quan trọng: serializable không nhất thiết nghĩa là database chạy từng transaction một. Database có thể chạy song song, nhưng phải đảm bảo kết quả cuối giống như có một thứ tự tuần tự hợp lệ.
+
+**Đánh đổi:**
+
+- Có thể block nhiều hơn hoặc abort transaction khi conflict.
+- Application phải retry transaction bị serialization failure.
+- Chi phí phụ thuộc workload và database implementation.
+
+### Race Condition 1: Lost Update
+
+```
+T1: READ balance = 100
+T2: READ balance = 100
+T1: WRITE balance = 150
+T2: WRITE balance = 130
+
+Kết quả: update của T1 bị mất
+```
+
+Cách tránh:
+
 ```sql
--- Predicate lock: lock TẤT CẢ rooms với start_time between X and Y
-SELECT * FROM bookings
-WHERE room_id = 123
-  AND end_time > '2024-01-01'
-  AND start_time < '2024-01-02'
-FOR SHARE;
--- → Ngăn transaction khác INSERT booking trong khoảng thời gian này
+UPDATE accounts
+SET balance = balance + 50
+WHERE id = 'A';
 ```
 
-**SSI — Serializable Snapshot Isolation (PostgreSQL 9.1+):**
+Hoặc dùng:
 
-Cải tiến so với 2PL: không block reads, chỉ abort khi có conflict thực sự.
+- `SELECT ... FOR UPDATE`
+- optimistic locking với version column
+- compare-and-set
+- unique/foreign/check constraint khi invariant biểu diễn được bằng constraint
+
+### Race Condition 2: Write Skew
+
+Write skew nguy hiểm vì hai transaction ghi vào hai row khác nhau nhưng phá cùng một invariant.
 
 ```
-1. Transaction bắt đầu → lấy snapshot (như Snapshot Isolation)
-2. Đọc và ghi tự do (không acquire locks)
-3. Khi commit: DB kiểm tra xem có conflict không
-4. Nếu có conflict → abort transaction
+Business rule: luôn phải có ít nhất 1 bác sĩ on-call.
+
+T1 Alice:
+  SELECT count(on_call=true) -> 2
+  UPDATE alice SET on_call=false
+
+T2 Bob:
+  SELECT count(on_call=true) -> 2
+  UPDATE bob SET on_call=false
+
+Kết quả: không còn ai on-call
+```
+
+Snapshot Isolation có thể cho cả hai transaction commit vì chúng ghi vào hai row khác nhau.
+
+Cách tránh:
+
+- Dùng Serializable và retry khi conflict.
+- Lock đúng phạm vi đại diện cho invariant.
+- Thiết kế constraint/materialized row để biến invariant thành một row/constraint có thể lock.
+
+Pattern nhận diện write skew:
+
+1. Transaction đọc một điều kiện tổng quát.
+2. Dựa vào kết quả đọc để quyết định ghi.
+3. Ghi vào object khác với object đã đọc hoặc ghi vào một phần của tập điều kiện.
+
+Ví dụ: đặt phòng, lịch trực, quota, inventory reservation nhiều điều kiện.
+
+### Race Condition 3: Phantom
+
+Phantom xảy ra khi transaction đọc một tập row theo điều kiện, transaction khác insert/delete row làm thay đổi tập đó.
+
+```
+T1: SELECT * FROM bookings WHERE room_id=1 AND time overlaps 10:00-11:00
+    -> không có booking
+
+T2: INSERT booking room_id=1 time 10:30-10:45
+T2: COMMIT
+
+T1: INSERT booking room_id=1 time 10:00-11:00
+```
+
+Nếu không có constraint/lock/isolation phù hợp, có thể double-book.
+
+Cách tránh tùy database:
+
+- Serializable.
+- Predicate/range locks.
+- Exclusion constraint nếu database hỗ trợ, ví dụ PostgreSQL cho một số bài toán booking.
+- Thiết kế dữ liệu theo slot cố định và unique constraint.
+
+### Implement Serializable
+
+**Two-Phase Locking (2PL)**
+
+2PL là cách pessimistic: transaction lấy lock trước khi đọc/ghi và giữ lock tới cuối transaction.
+
+```
+Phase 1: acquire locks
+Phase 2: release locks sau COMMIT/ROLLBACK
+```
+
+Ưu điểm: conflict bị chặn sớm.
+
+Nhược điểm: lock contention, deadlock, read có thể block write và write có thể block read.
+
+**Serializable Snapshot Isolation (SSI)**
+
+SSI là cách optimistic: transaction chạy trên snapshot, database theo dõi dependency/conflict và abort transaction nếu commit sẽ tạo lịch sử không serializable.
+
+PostgreSQL dùng SSI cho isolation level `SERIALIZABLE`.
+
+```
+1. Transaction đọc/ghi trên snapshot
+2. Database track read/write dependencies
+3. Khi phát hiện dangerous structure
+4. Abort một transaction
 5. Application retry
-
-→ Optimistic concurrency: giả sử không conflict → nếu sai thì retry
-→ Tốt khi ít conflict thực sự, throughput cao hơn 2PL
 ```
 
-**2PL vs SSI:**
-| | 2PL | SSI |
-|--|-----|-----|
-| **Approach** | Pessimistic (lock trước) | Optimistic (detect sau) |
-| **Read blocks write** | Có | Không |
-| **Write blocks read** | Có | Không |
-| **Conflict rate cao** | Tốt hơn SSI | Nhiều aborts |
-| **Conflict rate thấp** | Nhiều lock contention | ✅ Tốt hơn |
-| **PostgreSQL** | Trước 9.1 | 9.1+ |
+Ưu điểm: đọc thường không block ghi.
+
+Nhược điểm: transaction có thể abort, nhất là khi conflict cao hoặc transaction dài.
+
+### Chọn isolation level
+
+| Use case | Gợi ý |
+|----------|-------|
+| CRUD thông thường, không invariant phức tạp | Read Committed |
+| Report cần snapshot ổn định | Repeatable Read/Snapshot |
+| Atomic increment/decrement một row | Atomic SQL update + constraint |
+| Booking, quota, lịch trực, invariant nhiều row | Serializable hoặc lock/constraint thiết kế rõ |
+| Payment/ledger | Constraint chặt, transaction rõ, thường cần Serializable hoặc mô hình append-only ledger được kiểm soát |
+
+Rule thực tế:
+
+- Bắt đầu từ invariant nghiệp vụ, không bắt đầu từ tên isolation level.
+- Dùng constraint database khi có thể.
+- Nếu dùng Serializable/optimistic locking, code phải retry đúng cách.
+- Transaction càng dài, rủi ro conflict và lock contention càng cao.
+
+### Checklist
+
+- [ ] Invariant nào bắt buộc luôn đúng?
+- [ ] Invariant đó có thể enforce bằng constraint không?
+- [ ] Có read-then-write pattern không?
+- [ ] Có write skew/phantom risk không?
+- [ ] Nếu transaction abort do conflict, application có retry an toàn không?
+- [ ] Có external side effect nằm trong transaction không? Nếu có, cần outbox/idempotency.
+
+### Kết luận
+
+Transaction là công cụ để kiểm soát concurrency, không phải lá chắn tự động cho mọi bug. Muốn chọn isolation đúng, hãy xác định invariant cần bảo vệ, race condition có thể xảy ra, và chi phí retry/lock mà hệ thống chấp nhận được.
 
 ---
 
-[← Partitioning](./06-partitioning.md) | [Tiếp theo: Distributed Problems →](./08-distributed-problems.md)
+[← 6. Partitioning](./06-partitioning.md) | [8. Distributed Problems →](./08-distributed-problems.md)

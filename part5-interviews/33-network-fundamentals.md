@@ -2,83 +2,161 @@
 
 ## 33. Network Fundamentals
 
-> **TL;DR:** DNS phân giải domain thành IP qua chuỗi Recursive Resolver → Root → TLD → Nameserver. TCP đảm bảo tin cậy (3-way handshake), UDP nhanh hơn nhưng không đảm bảo. HTTP/3 dùng QUIC/UDP để giải quyết HOL blocking của HTTP/2. TLS mã hóa tất cả traffic; mTLS dùng cho service-to-service authentication.
+> **TL;DR:** System design cần hiểu DNS, TCP/UDP, HTTP evolution, TLS và load balancing. DNS phân giải tên thành endpoint nhưng không phải service discovery realtime. TCP cung cấp reliable ordered byte stream; UDP không đảm bảo nhưng là nền cho QUIC/HTTP/3. HTTP/2 multiplex nhiều stream trên một TCP connection nhưng vẫn chịu TCP-level head-of-line blocking. HTTP/3 chạy trên QUIC/UDP để giảm vấn đề này. TLS bảo vệ confidentiality/integrity; mTLS thêm xác thực client/service.
 
-### DNS
+### 1. DNS
+
+DNS phân giải domain thành record.
 
 ```
-Browser: "IP của api.example.com?"
-→ Recursive Resolver → Root Server → .com TLD → example.com Nameserver → IP
+Browser hỏi: api.example.com?
+  -> recursive resolver
+  -> root
+  -> TLD .com
+  -> authoritative nameserver example.com
+  -> IP/record
 ```
+
+Record phổ biến:
 
 | Record | Dùng cho |
-|--------|---------|
-| A | Domain → IPv4 |
-| CNAME | Alias → domain khác |
-| MX | Email server |
-| TXT | Verification, SPF, DKIM |
+|--------|----------|
+| **A** | domain -> IPv4 |
+| **AAAA** | domain -> IPv6 |
+| **CNAME** | alias tới domain khác |
+| **MX** | mail server |
+| **TXT** | verification, SPF/DKIM/DMARC |
+| **NS** | authoritative nameserver |
 
-**DNS cho System Design:**
-- **GeoDNS:** Trả về IP gần nhất → giảm latency
-- **DNS Failover:** Auto xóa IP unhealthy, nhưng không tức thì vì resolver/client có cache và TTL
-- **TTL thấp** trước khi migrate
+DNS có cache ở nhiều tầng: browser, OS, resolver, recursive DNS. TTL thấp giúp thay đổi nhanh hơn nhưng không đảm bảo failover tức thì vì client/resolver có thể cache hoặc behavior khác nhau.
 
-**Pitfall:** DNS không phải service discovery realtime. Nếu cần failover trong vài giây giữa instances nội bộ, dùng load balancer/service discovery; DNS phù hợp hơn cho routing cấp vùng hoặc endpoint ổn định.
+### DNS trong system design
 
-### TCP vs UDP
+Hợp cho:
+
+- routing cấp vùng,
+- endpoint ổn định,
+- traffic management cấp cao,
+- migration có kế hoạch.
+
+Không hợp cho:
+
+- service discovery realtime giữa pod/instance thay đổi liên tục,
+- failover vài giây tuyệt đối,
+- health checking chi tiết từng request.
+
+Trong nội bộ cluster, dùng load balancer/service discovery của platform thường phù hợp hơn.
+
+### 2. TCP vs UDP
 
 | | TCP | UDP |
 |-|-----|-----|
-| Kết nối | 3-way handshake | Không |
-| Tin cậy | Đảm bảo đến đúng, đủ, đúng thứ tự | Không đảm bảo |
-| Dùng khi | File transfer, HTTP, database | Video call, game, DNS, streaming |
+| Kết nối | Có handshake | Không có connection theo nghĩa TCP |
+| Reliability | Có retransmission | Không có mặc định |
+| Ordering | Đảm bảo thứ tự byte stream | Không đảm bảo |
+| Congestion control | Có | App/protocol tự xử lý nếu cần |
+| Hợp khi | HTTP/1.1, HTTP/2, DB connection | DNS, voice/video, game, QUIC |
 
-TCP tin cậy nhưng không miễn phí: handshake, congestion control và head-of-line blocking có thể tăng latency. UDP nhẹ hơn, nhưng nếu cần reliability thì application/protocol phía trên phải tự xử lý. QUIC là ví dụ: chạy trên UDP nhưng tự implement reliability, congestion control và encryption.
+TCP cung cấp reliable ordered stream, nhưng nếu packet mất, dữ liệu sau đó có thể bị chặn tới khi packet bị mất được retransmit. Đây là một dạng head-of-line blocking.
 
-### HTTP Evolution
+UDP nhẹ hơn nhưng không đáng tin theo mặc định. Nếu cần reliability trên UDP, protocol tầng trên phải tự làm. QUIC là ví dụ.
+
+### 3. HTTP evolution
 
 | | HTTP/1.1 | HTTP/2 | HTTP/3 |
 |-|----------|--------|--------|
-| Transport | TCP | TCP | QUIC (trên UDP) |
-| Multiplexing | Hạn chế, thường cần nhiều connections | Có nhiều streams trên 1 TCP connection | Có nhiều streams trên QUIC |
-| HOL blocking | Có ở request/connection level | Hết HOL ở HTTP layer, vẫn bị TCP-level HOL | Giảm TCP-level HOL vì QUIC multiplex ở user space |
-| Header compression | Không | HPACK | QPACK |
-| 0-RTT reconnect | Không | Không | Có, nhưng cần cẩn thận replay risk |
+| Transport | TCP | TCP | QUIC trên UDP |
+| Multiplexing | Hạn chế, thường dùng nhiều connection | Nhiều stream trên một TCP connection | Nhiều stream trên QUIC |
+| Header compression | Không như HTTP/2 | HPACK | QPACK |
+| HOL blocking | Connection/request level | HTTP-layer giảm, TCP-level vẫn còn | Giảm TCP-level HOL giữa streams |
 
-*HOL Blocking:* Một packet bị mất → toàn bộ stream đợi. HTTP/3 dùng QUIC/UDP giải quyết TCP-level HOL blocking.
+HTTP/2 cải thiện nhiều request song song qua một connection. Nhưng vì vẫn chạy trên TCP, mất packet có thể ảnh hưởng tất cả stream trên connection đó.
 
-### TLS/mTLS
+HTTP/3 chạy trên QUIC, multiplex stream ở tầng QUIC nên packet loss ở một stream không chặn tất cả stream theo cùng cách TCP.
 
-**TLS:** Client verify server certificate. Mọi HTTPS đều dùng TLS.
+### 4. TLS
 
-**mTLS (mutual TLS):** Cả client VÀ server đều xác thực lẫn nhau. Dùng trong service-to-service (Service Mesh).
+TLS cung cấp:
 
-**TLS Handshake (simplified):**
+- encryption,
+- integrity,
+- server authentication.
+
+TLS hiện đại dùng key exchange tạm thời như ECDHE để có forward secrecy: nếu private key server bị lộ sau này, attacker không tự động giải mã được traffic cũ đã capture.
+
+Đơn giản hóa TLS 1.3 handshake:
+
 ```
-Client → Server: "Tôi hỗ trợ TLS 1.3, cipher suites: [AES-GCM, ChaCha20...]"
-Client/Server: Trao đổi key shares cho ECDHE
-Server → Client: Certificate (public key + CA signature) + chosen cipher
-Client:          Verify certificate với trusted CA
-Both:            Tính session keys từ ECDHE shared secret
-→ Từ đây tất cả communication được mã hóa với session keys
+ClientHello: supported versions, cipher suites, key share
+ServerHello: chosen parameters, key share, certificate
+Client verifies certificate chain/hostname
+Both derive session keys
+Encrypted application data begins
 ```
 
-TLS hiện đại không mã hóa session key trực tiếp bằng public key của server như RSA key exchange cũ. TLS 1.3 dùng ephemeral Diffie-Hellman để có forward secrecy: lộ private key server sau này không tự động giải mã được traffic cũ đã capture.
+Chi tiết phụ thuộc TLS version và configuration, nhưng điểm chính là client phải verify certificate đúng.
 
-**Certificate management thực tế:**
-- **Let's Encrypt:** Free TLS certificates, auto-renew → không lý do gì không dùng HTTPS
-- **cert-manager (Kubernetes):** Tự động request, renew, rotate certificates
-- **Certificate pinning:** Mobile app chỉ trust specific certificate → chống MITM nhưng cứng đầu khi cần rotate
+### 5. mTLS
 
-### Checklist network khi system design
+TLS thường chỉ server trình certificate cho client. mTLS yêu cầu cả client cũng trình certificate.
 
-1. Client ở vùng nào, latency budget là bao nhiêu?
-2. Cần L4 load balancer hay L7 routing theo path/header?
-3. Timeout giữa services đã được set chưa?
-4. DNS TTL có phù hợp với kế hoạch failover/migration không?
-5. Traffic internal có cần mTLS không?
-6. Protocol cần bidirectional/streaming không, hay HTTP request-response đủ?
+```
+Service A verifies Service B
+Service B verifies Service A
+```
+
+Hợp khi:
+
+- service-to-service authentication,
+- zero-trust internal network,
+- service mesh,
+- workload identity.
+
+Đánh đổi:
+
+- certificate issuance/rotation,
+- debugging khó hơn,
+- clock/cert expiry issue,
+- cần PKI/process rõ.
+
+### 6. Load balancing network view
+
+| Loại | Dựa trên | Hợp khi |
+|------|----------|---------|
+| **L4 LB** | IP/port/TCP/UDP | TCP generic, performance cao |
+| **L7 LB** | HTTP host/path/header | API/web routing, canary, auth |
+| **DNS routing** | DNS answer | region-level routing |
+| **Client-side** | client chọn endpoint | SDK/service mesh/registry |
+
+L7 có nhiều context hơn nhưng overhead và complexity cao hơn.
+
+### 7. Timeouts
+
+Network không đáng tin, nên mọi call cần timeout.
+
+Timeout phải theo chain:
+
+```
+Client timeout > API timeout > downstream timeout
+```
+
+Nếu downstream timeout dài hơn caller timeout, downstream có thể vẫn xử lý sau khi caller đã bỏ cuộc, tạo retry/duplicate side effect.
+
+### Checklist network
+
+- [ ] Client ở region nào, latency budget là bao nhiêu?
+- [ ] DNS TTL có phù hợp migration/failover không?
+- [ ] Dùng L4 hay L7 load balancing?
+- [ ] Service-to-service có cần mTLS không?
+- [ ] Protocol cần request/response, streaming hay bidirectional?
+- [ ] Timeout/retry có đồng bộ trên call chain không?
+- [ ] Payload lớn có cần compression/CDN/range request không?
+- [ ] HTTP/2/3 có thật sự giải quyết bottleneck hiện tại không?
+
+### Kết luận
+
+Network là phần dễ bị xem nhẹ trong system design. DNS, TCP/UDP, HTTP và TLS đều có trade-off trực tiếp tới latency, reliability, failover và security. Không cần nhớ mọi packet, nhưng phải biết boundary nào không đáng tin và timeout/routing/auth hoạt động ở đâu.
 
 ---
 
-[← 32. Object Storage & File Handling](./32-object-storage.md) | [Trang chủ](../README.md) | [34. Consensus & Coordination →](./34-consensus-coordination.md)
+[← 32. Object Storage & File Handling](./32-object-storage.md) | [34. Consensus & Coordination →](./34-consensus-coordination.md)

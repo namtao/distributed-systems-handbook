@@ -4,102 +4,243 @@
 
 ## 15. API Design
 
-> **TL;DR:** REST là lựa chọn mặc định cho public API với đặc điểm human-readable và browser-native. gRPC phù hợp cho internal microservices cần performance cao. GraphQL giải quyết over/under-fetching cho clients có nhu cầu data phức tạp. Webhook là pattern ngược lại — server chủ động gọi client thay vì client poll. Versioning API cần kỷ luật: chỉ tạo version mới khi có breaking change, maintain ít nhất 2 versions đồng thời.
+> **TL;DR:** API là contract giữa client và server. REST/JSON là mặc định tốt cho public API vì dễ debug và tương thích rộng. gRPC/Protobuf hợp internal service-to-service cần contract chặt và latency thấp. GraphQL hợp client cần query linh hoạt nhưng làm caching/authorization/rate limit khó hơn. Webhook là callback async nên phải có signature, retry, idempotency và event versioning. Versioning chỉ nên dùng cho breaking changes.
 
-### HTTP Methods
+Thiết kế API tốt không chỉ là URL đẹp. Nó phải rõ:
 
-| Method | Mục đích | Idempotent? |
-|--------|---------|------------|
-| GET | Đọc dữ liệu | ✅ |
-| POST | Tạo mới | ❌ |
-| PUT | Cập nhật toàn bộ | ✅ |
-| PATCH | Cập nhật một phần | Tùy thiết kế |
-| DELETE | Xóa | ✅ |
+- Resource/action là gì?
+- Operation có idempotent không?
+- Error format thế nào?
+- Pagination/filter/sort ra sao?
+- Compatibility khi client cũ còn chạy?
+- Authn/authz ở đâu?
+- Rate limit và retry contract thế nào?
 
-Idempotent nghĩa là **hiệu ứng trên server** giống nhau khi gọi lặp lại, không có nghĩa response luôn giống nhau. `DELETE /users/1` gọi lần đầu có thể trả `204`, lần sau có thể trả `404`, nhưng user vẫn bị xóa như cũ.
+### 1. HTTP methods và idempotency
 
-### RESTful vs gRPC
+| Method | Dùng cho | Idempotent? | Ghi chú |
+|--------|----------|-------------|---------|
+| **GET** | Đọc | Có | Không tạo side effect nghiệp vụ |
+| **POST** | Tạo resource hoặc action không idempotent mặc định | Không | Có thể thêm idempotency key |
+| **PUT** | Replace toàn bộ resource tại URI | Có | Gọi lặp cùng payload cho cùng state |
+| **PATCH** | Cập nhật một phần | Tùy thiết kế | Có thể không idempotent nếu patch dạng increment |
+| **DELETE** | Xóa | Có | Response lần sau có thể khác, effect vẫn là đã xóa |
 
-| | REST | gRPC |
-|-|------|------|
-| Protocol | HTTP/1.1 + JSON | HTTP/2 + Protobuf |
-| Readability | ✅ Human-readable | ❌ Binary |
-| Performance | Đủ tốt cho public API, dễ debug | Thường tốt hơn cho internal RPC nhờ binary + HTTP/2 |
-| Browser support | ✅ Native | Cần proxy |
-| Schema | Không bắt buộc | ✅ Bắt buộc (type-safe) |
-| Streaming | ❌ | ✅ Bidirectional |
-| Dùng khi | Public API, web/mobile | Internal microservices |
+Idempotent nghĩa là hiệu ứng server sau nhiều lần gọi giống một lần gọi. Không có nghĩa response luôn giống nhau.
 
-### GraphQL — Thay thế REST cho complex queries
+### 2. REST/JSON
 
-**Vấn đề với REST:**
+REST/JSON thường là lựa chọn mặc định cho public API.
+
 ```
-Trang profile cần: user info + posts + followers + recommendations
-→ REST: 4 separate API calls (over-fetching hoặc under-fetching)
-
-/users/1         → {name, email, bio, phone, address, ...}  ← quá nhiều fields không cần
-/users/1/posts   → {posts: [...]}
-/users/1/follows → {followers: [...]}
-/recommendations → {items: [...]}
+GET /users/123
+POST /orders
+PATCH /orders/456
+DELETE /sessions/current
 ```
 
-**GraphQL giải quyết:**
-```graphql
-query {
-  user(id: 1) {
-    name
-    email
-    posts(last: 5) { title, createdAt }
-    followers { count }
-    recommendations { title, score }
+**Hợp khi:**
+
+- Public API.
+- Browser/mobile/third-party client.
+- Cần dễ debug bằng curl/browser/log.
+- Team muốn contract đơn giản.
+
+**Đánh đổi:**
+
+- Over-fetching/under-fetching với màn hình phức tạp.
+- Không có schema bắt buộc nếu không dùng OpenAPI/JSON Schema.
+- Performance không tối ưu bằng binary RPC trong một số internal workload.
+
+Best practices:
+
+- Dùng status code nhất quán.
+- Response error có format chuẩn.
+- Pagination rõ: cursor tốt hơn offset cho dataset lớn/thay đổi liên tục.
+- Filter/sort whitelist field cho phép.
+- Không lộ internal exception/raw stack trace.
+
+Ví dụ error response:
+
+```json
+{
+  "error": {
+    "code": "ORDER_NOT_FOUND",
+    "message": "Order not found",
+    "request_id": "req_abc123"
   }
 }
-→ 1 request, chỉ lấy đúng fields cần → giảm bandwidth, giảm round trips
 ```
 
-**Trade-offs GraphQL:**
-- ✅ Flexible, đúng data cần
-- ✅ Self-documenting (schema tự serve documentation)
-- ❌ Phức tạp hơn REST (caching khó vì không có URL)
-- ❌ N+1 query problem (giải bằng DataLoader)
-- Dùng khi: API cho clients có nhu cầu data khác nhau (mobile vs web), BFF pattern
+### 3. gRPC/Protobuf
 
-### Webhook — Async Callback
+gRPC dùng Protobuf làm contract và thường chạy trên HTTP/2.
 
-Thay vì client poll liên tục, server gọi lại client khi có event:
+```protobuf
+service PaymentService {
+  rpc Charge(ChargeRequest) returns (ChargeResponse);
+}
 
-```
-Client đăng ký: POST /webhooks { url: "https://myapp.com/hooks", events: ["order.paid"] }
-Server: khi order paid → POST https://myapp.com/hooks { event: "order.paid", data: {...} }
-```
-
-**Best practices:**
-- Retry với exponential backoff nếu client trả lỗi
-- Gửi signature (HMAC) để client verify request đến từ server thật
-- Idempotency key trong payload
-- Timeout ngắn (< 5s) — xử lý async ở consumer
-
-### API Versioning
-
-**URL versioning (phổ biến nhất):**
-```
-/api/v1/users  → version 1
-/api/v2/users  → version 2
-→ Dễ hiểu, dễ test, nhưng URL không RESTful thuần túy
+message ChargeRequest {
+  string order_id = 1;
+  int64 amount_cents = 2;
+  string idempotency_key = 3;
+}
 ```
 
-**Header versioning:**
-```
-GET /api/users
-Accept-Version: v2
-→ URL sạch, nhưng khó test bằng browser
+**Hợp khi:**
+
+- Internal microservices.
+- Cần schema/type rõ.
+- Cần streaming.
+- Muốn code generation cho nhiều ngôn ngữ.
+- Payload nhỏ và latency thấp quan trọng.
+
+**Đánh đổi:**
+
+- Binary khó debug hơn JSON.
+- Browser cần gRPC-Web/proxy trong nhiều trường hợp.
+- Compatibility phụ thuộc kỷ luật schema evolution.
+- Public third-party API có thể khó dùng hơn REST.
+
+### REST vs gRPC
+
+| | REST/JSON | gRPC/Protobuf |
+|-|-----------|---------------|
+| Client public | Rất hợp | Khó hơn |
+| Debug thủ công | Dễ | Khó hơn |
+| Contract | OpenAPI nếu có | Bắt buộc qua `.proto` |
+| Streaming | Hạn chế hơn | Mạnh |
+| Internal service | Đủ tốt | Rất hợp nếu team vận hành được |
+| Compatibility | Quản lý qua version/docs | Quản lý qua field number/schema |
+
+### 4. GraphQL
+
+GraphQL cho client chọn đúng field cần lấy.
+
+```graphql
+query {
+  user(id: "123") {
+    name
+    posts(first: 5) {
+      title
+      createdAt
+    }
+  }
+}
 ```
 
-**Quy tắc versioning:**
-- Chỉ tạo version mới khi breaking change (xóa field, đổi type)
-- Maintain ≥2 versions cùng lúc cho clients migrate
-- Thông báo deprecation ít nhất 6 tháng trước sunset
-- Thêm field mới thường không cần version mới nếu client cũ bỏ qua field lạ
+**Hợp khi:**
+
+- Nhiều client có nhu cầu dữ liệu khác nhau.
+- Mobile/web cần giảm round trip.
+- Backend for Frontend.
+- Product UI thay đổi nhanh.
+
+**Đánh đổi:**
+
+- Caching theo URL không tự nhiên như REST.
+- Dễ gặp N+1 query nếu resolver không batch.
+- Authorization field-level phức tạp.
+- Query quá sâu/quá đắt cần complexity limit/rate limit.
+- Monitoring theo endpoint khó hơn vì nhiều query đi qua một endpoint.
+
+GraphQL không thay thế database query trực tiếp. Server vẫn cần kiểm soát resolver, authz, pagination và cost.
+
+### 5. Webhook
+
+Webhook là server gọi ngược lại client khi có event.
+
+```
+Client đăng ký endpoint:
+  https://client.example.com/webhooks/orders
+
+Server gửi event:
+  POST /webhooks/orders
+  event = order.paid
+```
+
+Webhook luôn cần giả định network không ổn định và receiver có thể xử lý lặp.
+
+Best practices:
+
+- HMAC signature để receiver verify.
+- Timestamp trong signature để chống replay.
+- Event id/idempotency key.
+- Retry với exponential backoff.
+- Timeout ngắn; receiver nên enqueue rồi trả 2xx nhanh.
+- DLQ/manual replay cho event gửi thất bại lâu.
+- Event versioning.
+
+Ví dụ header:
+
+```http
+X-Webhook-Id: evt_123
+X-Webhook-Timestamp: 2026-06-11T10:00:00Z
+X-Webhook-Signature: sha256=...
+```
+
+### 6. API versioning
+
+Không phải thay đổi nào cũng cần version mới.
+
+**Thường non-breaking:**
+
+- Thêm optional field vào response.
+- Thêm endpoint mới.
+- Thêm enum value nếu client xử lý unknown tốt.
+
+**Thường breaking:**
+
+- Xóa field.
+- Đổi type field.
+- Đổi meaning field.
+- Biến optional thành required.
+- Thay đổi auth/error semantics.
+
+Cách versioning:
+
+| Cách | Ví dụ | Trade-off |
+------|-------|----------|
+| URL version | `/api/v1/users` | Dễ hiểu, phổ biến |
+| Header version | `Accept: application/vnd.app.v2+json` | URL sạch, khó test hơn |
+| Field/event version | `event_version: 2` | Hợp event/webhook |
+
+Deprecation period phải phụ thuộc loại client và hợp đồng. Public API thường cần thông báo dài hơn internal API; đừng hard-code một con số nếu không có policy tổ chức.
+
+### 7. Pagination
+
+Offset pagination:
+
+```http
+GET /orders?limit=20&offset=100
+```
+
+Dễ dùng nhưng chậm và có thể trùng/mất item khi dữ liệu thay đổi.
+
+Cursor pagination:
+
+```http
+GET /orders?limit=20&cursor=eyJjcmVhdGVkX2F0Ijoi..."}
+```
+
+Hợp hơn cho feed/list lớn. Cursor nên encode sort key ổn định, ví dụ `(created_at, id)`.
+
+### Checklist API Design
+
+- [ ] API phục vụ public client hay internal service?
+- [ ] Operation nào cần idempotency key?
+- [ ] Error response có format chuẩn không?
+- [ ] Pagination có ổn khi dữ liệu thay đổi không?
+- [ ] Authn/authz kiểm tra ở đâu?
+- [ ] Rate limit theo user/app/IP hay tenant?
+- [ ] Breaking change được version/deprecate thế nào?
+- [ ] Client cũ có bỏ qua field mới không?
+- [ ] Webhook có signature, retry và dedupe không?
+
+### Kết luận
+
+REST, gRPC, GraphQL và webhook giải quyết các bài toán khác nhau. Chọn theo boundary: public hay internal, synchronous hay async, contract chặt hay linh hoạt, human-debuggable hay machine-efficient.
 
 ---
 

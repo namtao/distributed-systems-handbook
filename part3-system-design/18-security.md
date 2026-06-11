@@ -4,91 +4,186 @@
 
 ## 18. Bảo mật & Phân quyền
 
-> **TL;DR:** Bảo mật cần được thiết kế từ đầu, không phải thêm vào sau. Authentication xác minh danh tính (ai đang gọi?), Authorization xác minh quyền (họ được làm gì?). JWT rất phổ biến nhưng có nhiều pitfall nguy hiểm. SQL Injection vẫn là lỗi phổ biến và nghiêm trọng dù đã có giải pháp rõ ràng là parameterized queries. OWASP Top 10 là danh sách tham chiếu chuẩn để review bảo mật hệ thống.
+> **TL;DR:** Security phải được thiết kế từ đầu. Authentication trả lời "ai đang gọi?", authorization trả lời "người đó được làm gì?". Password phải hash bằng thuật toán chuyên dụng như Argon2id/bcrypt/PBKDF2, không dùng SHA/MD5 thường. JWT tiện nhưng dễ sai: khó revoke, payload không mã hóa, cần validate signature/issuer/audience/expiry đúng. OWASP Top 10 là tài liệu awareness chuẩn; bản hiện tại được OWASP công bố là Top 10:2025.
 
-### Authentication (Xác thực danh tính)
+Security không phải một feature riêng lẻ. Nó nằm trong:
 
-**Password Storage:** Không bao giờ lưu raw password hoặc tự hash bằng SHA/MD5. Dùng password hashing chuyên dụng như Argon2id, bcrypt hoặc PBKDF2 với salt ngẫu nhiên và cost factor phù hợp.
+- design,
+- code,
+- dependency,
+- deployment,
+- monitoring,
+- incident response.
 
-**Session-based:** Server tạo session, lưu trên server (stateful). Dễ revoke khi logout.
+### 1. Authentication
 
-**JWT (JSON Web Token):** Token tự chứa, ký số, stateless. Khó revoke trước hạn.
+Authentication xác minh danh tính.
 
-**OAuth2:** Framework ủy quyền cho phép app truy cập tài nguyên thay mặt user mà không cần biết password của user.
+| Cơ chế | Dùng khi | Lưu ý |
+|--------|----------|-------|
+| **Session cookie** | Web app truyền thống | Dễ revoke server-side, cần CSRF protection |
+| **JWT access token** | API/mobile/internal auth | Stateless hơn, revoke khó hơn |
+| **OAuth2** | Ủy quyền cho app truy cập tài nguyên | OAuth2 là authorization framework |
+| **OpenID Connect** | Login identity trên OAuth2 | OIDC trả lời user là ai |
+| **MFA/WebAuthn** | Tăng bảo vệ tài khoản | Hardware/security key mạnh hơn OTP SMS |
 
-**OpenID Connect (OIDC):** Lớp authentication xây trên OAuth2, dùng cho "Login with Google/Facebook". Nói ngắn gọn: OAuth2 trả lời "app này được quyền làm gì?", OIDC trả lời thêm "user này là ai?".
+### Password storage
 
-**MFA:** Kết hợp ≥2 yếu tố: password + OTP/hardware key.
+Không bao giờ lưu raw password. Không tự hash bằng SHA-256/MD5.
 
-### Authorization (Phân quyền)
+Nên dùng password hashing chuyên dụng:
 
-**RBAC (Role-Based):** User có roles, roles có permissions.
-```
-User → Role (Admin/Editor/Viewer) → Permissions (read/write/delete)
-```
+- Argon2id,
+- bcrypt,
+- PBKDF2 nếu cần compatibility/FIPS tùy môi trường.
 
-**ABAC (Attribute-Based):** Quyết định dựa trên attributes của user, resource, và context.
-```
-User(dept=HR) CAN access Resource(type=employee_data) IF time IS working_hours
-```
+Yêu cầu:
 
-### Bảo mật API
+- salt ngẫu nhiên mỗi password,
+- cost factor phù hợp và có thể tăng theo thời gian,
+- rate limit login,
+- MFA cho tài khoản quan trọng,
+- reset password token ngắn hạn và dùng một lần.
 
-**Chống XSS:** Escape/encode mọi user input khi hiển thị HTML. Dùng Content Security Policy.
+### JWT pitfalls
 
-**Chống CSRF:** CSRF token trong form, cookie `SameSite=Lax/Strict`, và không dùng GET cho thao tác thay đổi dữ liệu.
+JWT payload thường chỉ base64url-encoded, không được mã hóa mặc định. Ai có token đều có thể đọc payload.
 
-**Cookie flags quan trọng:**
-- `Secure`: chỉ gửi qua HTTPS
-- `HttpOnly`: chặn JavaScript đọc (ngăn XSS đánh cắp session)
-- `SameSite=Lax` hoặc `Strict`: giảm rủi ro gửi cookie cross-site; chọn `Strict` có thể ảnh hưởng UX login/redirect
+Không lưu secret/PII nhạy cảm trong JWT nếu không có lý do và cơ chế bảo vệ phù hợp.
 
-**Rate Limiting:** Bảo vệ khỏi brute force, DDoS. Chi tiết ở [Phần 29](../part5-interviews/29-rate-limiting.md).
+Checklist validate JWT:
 
-**SQL Injection — Lỗi phổ biến và nghiêm trọng:**
+- Verify signature.
+- Chỉ cho phép algorithm mong đợi, không tin `alg` từ token một cách mù quáng.
+- Check `exp`, `nbf`, `iat` nếu dùng.
+- Check `iss` và `aud`.
+- Xử lý key rotation qua `kid` cẩn thận.
+- Access token nên ngắn hạn; refresh token cần revocation/rotation.
+
+Lưu JWT ở đâu phụ thuộc client và threat model. Với browser app, httpOnly secure cookie giảm rủi ro token bị JavaScript đọc khi XSS, nhưng cần CSRF protection. LocalStorage dễ dùng nhưng nếu XSS xảy ra, token có thể bị đánh cắp.
+
+### 2. Authorization
+
+Authorization kiểm tra quyền.
+
+| Model | Cách nghĩ | Hợp khi |
+|-------|-----------|---------|
+| **RBAC** | user -> role -> permission | Admin/editor/viewer, enterprise app đơn giản |
+| **ABAC** | quyết định dựa trên attribute user/resource/context | Policy phức tạp theo phòng ban, region, time |
+| **ReBAC** | quyền dựa trên quan hệ | Google Drive-style sharing, org graph |
+
+Rule:
+
+- Deny by default.
+- Check quyền server-side, không tin client.
+- Check ở object/resource level, không chỉ route level.
+- Log các action nhạy cảm.
+- Test broken access control bằng case "user A truy cập resource của user B".
+
+### 3. API Security
+
+**SQL Injection**
+
+Sai:
+
 ```python
-# ❌ NGUY HIỂM — user nhập vào: ' OR '1'='1
-query = f"SELECT * FROM users WHERE name = '{user_input}'"
-# → "SELECT * FROM users WHERE name = '' OR '1'='1'"
-# → Trả về TẤT CẢ users!
-
-# ✅ ĐÚNG — dùng parameterized queries
-cursor.execute("SELECT * FROM users WHERE name = %s", (user_input,))
+query = f"SELECT * FROM users WHERE email = '{email}'"
 ```
 
-**JWT Security Pitfalls:**
-```
-Vấn đề 1: Lưu JWT trong localStorage
-→ Dễ bị XSS steal → dùng httpOnly cookie thay thế
+Đúng:
 
-Vấn đề 2: Không validate JWT đúng cách
-→ alg=none attack: tắt signature verification
-→ ALWAYS specify expected algorithm explicitly
-
-Vấn đề 3: Access token sống quá lâu
-→ Nếu bị steal → attacker có 7 ngày
-→ Access token: 15 phút; Refresh token: 7 ngày (revocable)
-
-Vấn đề 4: Sensitive data trong payload
-→ JWT payload không mã hóa, chỉ base64 encode
-→ Bất kỳ ai có token đều đọc được payload
-→ Không lưu password, credit card, PII trong JWT
+```python
+cursor.execute("SELECT * FROM users WHERE email = %s", (email,))
 ```
 
-### OWASP Top 10 — Quick Reference
+Dùng parameterized queries/prepared statements. Input validation không thay thế parameterized query.
 
-| # | Vulnerability | Phòng chống |
-|---|--------------|-------------|
-| 1 | Broken Access Control | RBAC/ABAC đúng cách, deny-by-default |
-| 2 | Cryptographic Failures | TLS đúng cấu hình, secret management, password hashing chuyên dụng |
-| 3 | Injection (SQL, XSS) | Parameterized queries, input validation |
-| 4 | Insecure Design | Threat modeling, security by design |
-| 5 | Security Misconfiguration | IaC, config audit, disable defaults |
-| 6 | Vulnerable Components | Dependency scanning (Snyk, Dependabot) |
-| 7 | Auth Failures | MFA, strong password policy, rate limit login |
-| 8 | Software Integrity Failures | Verify dependencies (checksums, signatures) |
-| 9 | Logging Failures | Log all auth events, centralize logs |
-| 10 | SSRF | Validate URLs, block internal IPs |
+**XSS**
+
+- Escape/encode output theo context HTML/JS/URL.
+- Dùng framework escaping đúng cách.
+- Content Security Policy giúp giảm impact nhưng không thay thế escaping.
+- Không render HTML từ user input nếu không sanitize kỹ.
+
+**CSRF**
+
+Nếu dùng cookie auth:
+
+- CSRF token cho state-changing request.
+- `SameSite=Lax` hoặc `Strict` khi phù hợp.
+- Không dùng `GET` cho operation thay đổi state.
+
+**Cookie flags**
+
+- `Secure`: chỉ gửi qua HTTPS.
+- `HttpOnly`: JavaScript không đọc được cookie.
+- `SameSite`: giảm cross-site request risk.
+
+**Rate limiting**
+
+Áp dụng cho:
+
+- login,
+- password reset,
+- OTP/MFA,
+- public API,
+- expensive endpoint.
+
+Rate limit không thay thế authz, nhưng giảm brute force và abuse.
+
+### 4. Secrets và supply chain
+
+Secrets:
+
+- Không commit secret vào git.
+- Dùng secret manager hoặc KMS phù hợp.
+- Rotate secret.
+- Tách secret theo environment.
+- Log không được chứa token/password/API key.
+
+Dependencies:
+
+- Pin version hợp lý.
+- Scan dependency vulnerability.
+- Update định kỳ.
+- Kiểm soát package source.
+- Với build/deploy, bảo vệ CI/CD token và artifact integrity.
+
+### 5. OWASP Top 10:2025
+
+Theo trang chính thức của OWASP, bản hiện tại là **OWASP Top 10:2025**: <https://owasp.org/Top10/2025/>
+
+| # | Risk | Hướng phòng chống |
+|---|------|-------------------|
+| A01 | Broken Access Control | deny-by-default, object-level authz, tests |
+| A02 | Security Misconfiguration | secure defaults, config review, hardening |
+| A03 | Software Supply Chain Failures | dependency scanning, artifact integrity, CI/CD security |
+| A04 | Cryptographic Failures | TLS đúng, secret management, password hashing chuyên dụng |
+| A05 | Injection | parameterized queries, output encoding, validation |
+| A06 | Insecure Design | threat modeling, secure design review |
+| A07 | Authentication Failures | MFA, session/token hygiene, rate limit |
+| A08 | Software or Data Integrity Failures | signed artifacts, trusted updates, integrity checks |
+| A09 | Security Logging and Alerting Failures | audit logs, alerting, incident detection |
+| A10 | Mishandling of Exceptional Conditions | fail safe, không lộ lỗi nhạy cảm, xử lý exception nhất quán |
+
+OWASP Top 10 là awareness document, không phải checklist đầy đủ cho mọi hệ thống. Với hệ quan trọng, cần threat modeling, secure code review, pentest, dependency review và incident playbook.
+
+### Checklist security trong system design
+
+- [ ] Ai là caller? Authn bằng gì?
+- [ ] Caller được phép làm gì? Authz ở object level chưa?
+- [ ] Token/session revoke thế nào?
+- [ ] Password hash bằng thuật toán chuyên dụng chưa?
+- [ ] API có rate limit cho endpoint nhạy cảm không?
+- [ ] Input vào SQL/command/template có parameterized/escaped không?
+- [ ] Cookie có `Secure`, `HttpOnly`, `SameSite` phù hợp không?
+- [ ] Secret có nằm trong log/git/image không?
+- [ ] Dependency/build pipeline có kiểm soát không?
+- [ ] Có audit log cho action nhạy cảm không?
+
+### Kết luận
+
+Security tốt là kiểm soát identity, permission, input, secret, dependency và logging theo từng boundary. Đừng chỉ thêm JWT hoặc OAuth rồi coi là xong; phần khó nhất thường là authorization đúng ở resource level và vận hành token/secret/dependency an toàn.
 
 ---
 

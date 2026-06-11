@@ -4,146 +4,240 @@
 
 ## 26. Domain-Driven Design (DDD)
 
-> **TL;DR:** DDD giải quyết vấn đề khi code và business nói "ngôn ngữ khác nhau" dẫn đến miscommunication và bugs. Strategic Design xác định Bounded Contexts — ranh giới mà một model có ý nghĩa nhất quán (cùng từ "Customer" nhưng mỗi context có nghĩa khác). Tactical Design cung cấp building blocks: Entity (có identity), Value Object (immutable, không có identity), Aggregate (nhóm nhất quán với một Root), Domain Events (sự kiện quan trọng trong domain), và Repository (tách domain khỏi persistence). Ubiquitous Language đảm bảo code phản ánh đúng ngôn ngữ business.
+> **TL;DR:** DDD giúp team thiết kế phần mềm theo domain thật, không chỉ theo bảng database hoặc framework. Strategic Design tập trung vào bounded context và context map. Tactical Design dùng entity, value object, aggregate, domain event và repository để giữ business rule trong domain model. DDD hữu ích khi domain phức tạp; với CRUD đơn giản, áp dụng quá nhiều pattern DDD có thể làm code nặng không cần thiết.
 
-### Tại sao DDD?
+DDD bắt đầu từ vấn đề giao tiếp:
 
-Khi hệ thống phức tạp, code và business dần "nói ngôn ngữ khác nhau" → miscommunication → bugs.
-
-DDD: Dùng **cùng một ngôn ngữ** trong code và business conversation.
-
-### Strategic Design (cấp độ kiến trúc)
-
-**Bounded Context:** Ranh giới rõ ràng, trong đó một model có ý nghĩa nhất quán.
 ```
-Sales Context:         "Customer" = người mua tiềm năng
-Support Context:       "Customer" = người đã mua + có vấn đề cần hỗ trợ
-Shipping Context:      "Customer" = địa chỉ nhận hàng
+Business nói: "khách hàng đã xác nhận đơn"
+Code nói: user.status = 3
+DB nói: flag_confirmed = true
 ```
-"Customer" trong 3 contexts có nghĩa khác nhau → **không được share** cùng một model!
 
-**Context Map — Quan hệ giữa contexts:**
+Khi ngôn ngữ lệch nhau, bug nghiệp vụ dễ xuất hiện. DDD cố đưa ngôn ngữ business vào code.
 
-| Quan hệ | Mô tả |
-|---------|-------|
-| Shared Kernel | Hai team dùng chung một phần model |
-| Customer-Supplier | Upstream cung cấp API, downstream tiêu thụ |
-| Anti-Corruption Layer | Tạo lớp translation để cô lập legacy system |
+### Khi nào DDD hữu ích?
 
-### Tactical Design (code level)
+Hữu ích khi:
 
-**Entity:** Object có identity duy nhất, tồn tại qua thời gian.
+- Domain phức tạp, nhiều rule.
+- Cùng một từ có nghĩa khác nhau ở các phòng ban.
+- Business rule thay đổi thường xuyên.
+- Sai rule gây hậu quả lớn.
+- Team dev cần nói chuyện sâu với domain expert.
+
+Không cần quá nặng khi:
+
+- CRUD đơn giản.
+- Logic chủ yếu là nhập/xuất dữ liệu.
+- Domain ít rule.
+- Team nhỏ cần ship nhanh và complexity thấp.
+
+### 1. Ubiquitous Language
+
+Ubiquitous Language là ngôn ngữ chung giữa business và engineering.
+
+Không tốt:
+
+```python
+user.status = "inactive"
+```
+
+Tốt hơn nếu domain thật sự nói như vậy:
+
+```python
+customer.deactivate_account(reason)
+```
+
+Tên class/method/event nên phản ánh business concept, không chỉ database column.
+
+### 2. Bounded Context
+
+Bounded Context là ranh giới nơi một model có nghĩa nhất quán.
+
+Ví dụ "Customer":
+
+```
+Sales Context:
+  Customer = lead/prospect/người có thể mua
+
+Billing Context:
+  Customer = payer với invoice/payment method
+
+Support Context:
+  Customer = người tạo ticket cần hỗ trợ
+
+Shipping Context:
+  Customer = thông tin người nhận hàng/địa chỉ
+```
+
+Không nên ép tất cả dùng chung một `Customer` model khổng lồ. Nó sẽ chứa field và rule của mọi context, rồi không ai hiểu hết.
+
+### 3. Context Map
+
+Context map mô tả quan hệ giữa bounded contexts.
+
+| Quan hệ | Nghĩa |
+|---------|------|
+| **Customer/Supplier** | Upstream cung cấp API/model cho downstream |
+| **Conformist** | Downstream chấp nhận model của upstream |
+| **Anti-Corruption Layer** | Downstream dịch model upstream sang model riêng |
+| **Shared Kernel** | Hai context chia sẻ một phần model nhỏ và được quản lý chặt |
+| **Published Language** | Giao tiếp qua contract/schema công khai |
+
+Anti-Corruption Layer hữu ích khi tích hợp legacy hoặc third-party API có model không muốn lan vào domain nội bộ.
+
+### 4. Entity
+
+Entity có identity và vòng đời.
+
 ```python
 class Order:
-    id: OrderId      # Identity — 2 orders với cùng items vẫn là 2 objects khác nhau
+    id: OrderId
     status: OrderStatus
-    items: List[OrderItem]
+    items: list[OrderItem]
 ```
 
-**Value Object:** Không có identity — được định nghĩa bởi giá trị. Immutable.
+Hai order có cùng items vẫn là hai entity khác nhau vì identity khác nhau.
+
+### 5. Value Object
+
+Value Object được định nghĩa bởi giá trị, thường immutable.
+
 ```python
+@dataclass(frozen=True)
 class Money:
     amount: Decimal
     currency: str
-    # Không có ID — Money(100, "VND") == Money(100, "VND")
 ```
 
-**Aggregate:** Nhóm Entity + Value Object, xử lý như 1 đơn vị nhất quán. **Aggregate Root** là entry point duy nhất.
+`Money(100, "USD")` bằng một `Money(100, "USD")` khác nếu giá trị giống nhau.
+
+Value Object hợp cho:
+
+- Money,
+- Email,
+- Address,
+- DateRange,
+- Quantity.
+
+Nó giúp gom validation và behavior vào đúng chỗ.
+
+### 6. Aggregate
+
+Aggregate là cụm object được thay đổi như một đơn vị nhất quán. Aggregate Root là entry point.
+
 ```
 Order (Aggregate Root)
-  ├── OrderItem (Entity)
-  └── ShippingAddress (Value Object)
-
-# Rule: Chỉ tương tác qua Order, không gọi OrderItem trực tiếp
+  -> OrderItem
+  -> ShippingAddress
+  -> AppliedDiscount
 ```
 
-**Ubiquitous Language:** Code phải phản ánh business language.
-```python
-# Sai — technical language
-userRecord.status = "INACTIVE"
+Rule:
 
-# Đúng — domain language  
-customer.deactivateAccount()  # developer và BA đều hiểu
+- Bên ngoài chỉ gọi method trên aggregate root.
+- Aggregate bảo vệ invariant nội bộ.
+- Transaction thường commit một aggregate hoặc một số ít aggregate.
+- Không để object bên ngoài sửa child entity tùy tiện.
+
+Ví dụ:
+
+```python
+class Order:
+    def add_item(self, product_id: str, quantity: int, price: Money) -> None:
+        if self.status != OrderStatus.DRAFT:
+            raise InvalidOperation("Cannot change confirmed order")
+        if quantity <= 0:
+            raise InvalidOperation("Quantity must be positive")
+        self.items.append(OrderItem(product_id, quantity, price))
 ```
 
-### Domain Events
+Business rule nằm trong domain, không rải rác ở controller.
 
-Events phát sinh từ trong domain (khác với integration events gửi ra ngoài):
+### 7. Domain Event
+
+Domain event là sự kiện quan trọng đã xảy ra trong domain.
 
 ```python
-@dataclass
+@dataclass(frozen=True)
 class OrderConfirmed:
     order_id: str
     customer_id: str
-    total_amount: Decimal
     confirmed_at: datetime
-    items: List[OrderItem]
-
-class Order:
-    def confirm(self, confirmed_at: datetime) -> List[DomainEvent]:
-        if self.status != OrderStatus.PENDING:
-            raise InvalidOperationError("Only pending orders can be confirmed")
-        self.status = OrderStatus.CONFIRMED
-        return [OrderConfirmed(
-            order_id=self.id,
-            customer_id=self.customer_id,
-            total_amount=self.total_amount(),
-            confirmed_at=confirmed_at,
-            items=self.items
-        )]
 ```
 
-Domain events được raise bên trong domain → Application layer lắng nghe và dispatch. Thời gian hiện tại nên được truyền từ application layer/clock abstraction vào domain thay vì gọi `datetime.now()` trực tiếp, để test dễ và tránh phụ thuộc hạ tầng trong domain model.
+Domain event khác integration event:
 
-### Repository Pattern
+| | Domain event | Integration event |
+|-|--------------|-------------------|
+| Phạm vi | Trong bounded context | Gửi ra ngoài context/service |
+| Mục đích | Kích hoạt logic domain/app nội bộ | Tích hợp với hệ khác |
+| Payload | Có thể dùng model nội bộ | Nên là contract ổn định |
 
-Tách biệt domain logic khỏi persistence:
+Không phải domain event nào cũng cần publish ra Kafka. Có thể chỉ dùng trong cùng process để tách logic.
+
+### 8. Repository
+
+Repository cung cấp collection-like interface cho aggregate.
 
 ```python
-class OrderRepository(ABC):
-    @abstractmethod
-    def find_by_id(self, order_id: str) -> Optional[Order]: ...
-    
-    @abstractmethod
+class OrderRepository(Protocol):
+    def find_by_id(self, order_id: str) -> Order | None: ...
     def save(self, order: Order) -> None: ...
-
-# Implementation (infrastructure layer):
-class PostgresOrderRepository(OrderRepository):
-    def find_by_id(self, order_id: str) -> Optional[Order]:
-        row = self.db.query("SELECT * FROM orders WHERE id = %s", order_id)
-        return self._map_to_order(row) if row else None
 ```
 
-Domain không biết PostgreSQL tồn tại. Test dễ dàng với InMemoryOrderRepository.
+Domain không cần biết PostgreSQL, MongoDB hay ORM cụ thể.
 
-### Ví dụ thực tế — E-commerce Domain Map
+Lưu ý: repository không nên trở thành nơi chứa business logic. Nó là abstraction persistence, không phải domain service.
+
+### 9. Domain Service
+
+Domain service dùng khi logic nghiệp vụ không tự nhiên thuộc về một entity/value object cụ thể.
+
+Ví dụ:
+
+- pricing policy cần nhiều aggregate,
+- fraud scoring domain rule,
+- currency conversion rule.
+
+Đừng biến mọi helper thành domain service. Nếu behavior thuộc về aggregate, đặt nó trong aggregate.
+
+### Ví dụ E-commerce Context Map
 
 ```
-[Sales BC]          [Inventory BC]       [Shipping BC]
-Product (catalog)   Product (stock item) Product (physical item)
-Customer (lead)     ─────────────────    Customer (delivery address)
-Order               StockReservation     Shipment
-                    
-[Payment BC]        [Support BC]
-Customer (payer)    Customer (ticket raiser)
-Transaction         Ticket
-Invoice             
+Catalog Context
+  Product = thông tin hiển thị/bán hàng
+
+Inventory Context
+  StockItem = số lượng tồn/kho/vị trí
+
+Ordering Context
+  Order = giỏ hàng đã checkout, trạng thái đơn
+
+Payment Context
+  Payment = authorization/capture/refund
+
+Shipping Context
+  Shipment = kiện hàng/vận chuyển/tracking
 ```
 
-Anti-Corruption Layer ví dụ:
-```python
-# Shipping BC muốn dùng "Customer" từ Sales BC
-# Nhưng Sales BC có nhiều fields không liên quan
+`Product` trong Catalog không nên tự động là `StockItem` trong Inventory. Chúng có thể chia sẻ `product_id`, nhưng model và rule khác nhau.
 
-class ShippingCustomerAdapter:  # ACL
-    def from_sales_customer(self, sales_customer: SalesCustomer) -> ShippingAddress:
-        return ShippingAddress(
-            name=sales_customer.full_name,
-            street=sales_customer.primary_address.street,
-            city=sales_customer.primary_address.city,
-            # Bỏ qua credit_limit, lead_source, purchase_history...
-        )
-```
+### Checklist DDD
+
+- [ ] Domain có đủ phức tạp để cần DDD không?
+- [ ] Ubiquitous language đã rõ chưa?
+- [ ] Bounded context nào đang bị trộn?
+- [ ] Từ nào có nhiều nghĩa ở nhiều context?
+- [ ] Aggregate nào bảo vệ invariant nào?
+- [ ] Transaction boundary có khớp aggregate không?
+- [ ] Domain event nào cần nội bộ, event nào cần publish ra ngoài?
+- [ ] Có Anti-Corruption Layer cho legacy/third-party không?
+
+### Kết luận
+
+DDD không phải bộ pattern để làm code "enterprise". Nó là cách giữ model phần mềm khớp với domain. Dùng DDD khi domain phức tạp và ngôn ngữ chung quan trọng; đừng áp dụng máy móc cho CRUD đơn giản.
 
 ---
 

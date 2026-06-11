@@ -4,136 +4,249 @@
 
 ## 24. Deployment & Infrastructure
 
-> **TL;DR:** Chọn deployment strategy phù hợp rủi ro chấp nhận được: Blue-Green cho rollback nhanh, Canary cho giảm blast radius, Rolling Update khi không có extra infrastructure. Kubernetes chuẩn hóa container orchestration với pods, deployments, services, ingress — cần cấu hình requests/limits hợp lý để tránh noisy neighbor. GitOps biến Git thành source of truth cho cluster state — rollback bằng git revert. Database migrations phải backward-compatible và chạy như bước deploy được kiểm soát, không để nhiều app pods tự chạy race nhau khi start.
+> **TL;DR:** Deployment strategy quyết định blast radius và rollback: rolling update đơn giản, blue-green rollback nhanh nhưng tốn tài nguyên, canary giảm rủi ro nếu monitoring tốt. Kubernetes chuẩn hóa container orchestration nhưng cần requests/limits, probes và rollout config đúng. GitOps dùng Git làm source of truth cho cluster state. Database migration phải backward-compatible và được triển khai theo nhiều bước, không để nhiều app instance tự chạy migration cạnh tranh khi start.
 
-### Deployment Patterns
+Infrastructure tốt không chỉ là "chạy được". Nó phải:
 
-**Blue-Green:**
+- deploy lặp lại được,
+- rollback được,
+- quan sát được,
+- chịu lỗi được,
+- có backup/restore thật,
+- có audit trail.
+
+### 1. Deployment patterns
+
+| Pattern | Cách làm | Hợp khi | Đánh đổi |
+|---------|----------|---------|----------|
+| **Rolling update** | Thay instance từng phần | Mặc định phổ biến | Rollback không tức thì, version cũ/mới cùng tồn tại |
+| **Blue-green** | Chạy hai environment, switch traffic | Cần rollback nhanh | Tốn tài nguyên, DB schema phải compatible |
+| **Canary** | Cho một phần nhỏ traffic vào version mới | Muốn giảm blast radius | Cần metrics/alert tốt |
+| **Feature flag** | Deploy code trước, bật tính năng sau | Tách deploy khỏi release | Flag lifecycle phải quản lý |
+
+### Rolling update
+
 ```
-Traffic: 100% → [Blue (v1)]    [Green (v2)] — idle
-Deploy:  test Green
-Switch:  Traffic: 0% Blue → 100% Green
-```
-- Rollback nhanh: switch traffic lại Blue nếu database/schema vẫn compatible
-- Cost: chạy 2 environments song song
-
-**Canary:**
-```
-Traffic: 95% → [v1]    5% → [v2]
-Monitor v2: nếu OK → dần dần tăng % cho v2
-```
-- Giảm risk: chỉ 5% users bị ảnh hưởng nếu có bug
-- Cần feature flags, monitoring tốt
-
-**Rolling Update:**
-```
-[v1][v1][v1][v1] → [v2][v1][v1][v1] → [v2][v2][v1][v1] → [v2][v2][v2][v2]
-```
-- Không cần extra infrastructure
-- Rollback chậm hơn
-
-### Multi-Region Architecture
-
-**Active-Passive:** Primary region xử lý traffic. Secondary region dự phòng, tự động failover khi primary chết.
-- RTO: vài phút (failover time)
-- Cost: thấp hơn active-active
-
-**Active-Active:** Cả hai region xử lý traffic. Data sync hai chiều.
-- RTO: ~0 (không có failover)
-- Phức tạp: conflict resolution, data consistency
-
-**Khi nào dùng multi-region:**
-- RPO/RTO yêu cầu thấp (không chấp nhận mất data hay downtime)
-- Users ở nhiều vùng địa lý → giảm latency
-- Compliance/GDPR yêu cầu data locality
-
-### Container & Kubernetes
-
-**Docker:** Đóng gói app + dependencies thành container. "Works on my machine" → "Works everywhere".
-
-**Kubernetes (K8s):**
-```
-K8s Cluster:
-  [Master Node]: API Server, Scheduler, Controller Manager
-  [Worker Nodes]: Pod 1 (container), Pod 2 (container), ...
+[v1][v1][v1][v1]
+[v2][v1][v1][v1]
+[v2][v2][v1][v1]
+[v2][v2][v2][v2]
 ```
 
-**Core concepts:**
-- **Pod:** Đơn vị nhỏ nhất, chứa 1+ containers — cùng network namespace, cùng storage
-- **Deployment:** Manages pod replicas, rolling updates, rollback
-- **Service:** Stable DNS endpoint cho pods (ClusterIP — internal; NodePort — external port; LoadBalancer — cloud LB)
-- **Ingress:** HTTP/HTTPS routing rules → services (thường dùng nginx-ingress hoặc Traefik)
-- **ConfigMap:** Non-sensitive config (env vars, config files)
-- **Secret:** Sensitive data (passwords, tokens) — base64 encoded (KHÔNG phải encrypted — dùng Vault hoặc Sealed Secrets cho production)
-- **PersistentVolumeClaim (PVC):** Request storage cho stateful workloads
-- **HorizontalPodAutoscaler (HPA):** Tự động scale pods dựa trên CPU/memory/custom metrics
+Trong rolling update, version cũ và mới chạy song song. Vì vậy API, schema và message format phải backward/forward compatible trong giai đoạn deploy.
 
-**Resource Requests/Limits — Quan trọng trong production:**
+### Blue-green
+
+```
+Blue:  live v1
+Green: idle v2
+
+Deploy/test Green
+Switch traffic Blue -> Green
+Rollback = switch lại Blue
+```
+
+Rollback nhanh chỉ đúng nếu database/schema và external side effects vẫn tương thích. Nếu v2 đã chạy migration phá v1, switch traffic lại Blue có thể không rollback được.
+
+### Canary
+
+```
+1% traffic -> v2
+5% traffic -> v2
+25% traffic -> v2
+100% traffic -> v2
+```
+
+Canary cần:
+
+- metric theo version,
+- error budget/abort condition,
+- tự động hoặc thủ công tăng traffic,
+- rollback rõ.
+
+Không có observability tốt thì canary chỉ là rolling update chậm hơn.
+
+### 2. Kubernetes concepts
+
+| Thành phần | Nghĩa |
+|------------|------|
+| **Pod** | Đơn vị chạy container, chia sẻ network/storage namespace |
+| **Deployment** | Quản lý replicas và rollout cho stateless app |
+| **StatefulSet** | Quản lý workload stateful cần identity ổn định |
+| **Service** | Endpoint ổn định cho một nhóm pod |
+| **Ingress/Gateway** | HTTP routing từ ngoài vào service |
+| **ConfigMap** | Config không nhạy cảm |
+| **Secret** | Dữ liệu nhạy cảm được Kubernetes quản lý; cần cấu hình bảo vệ phù hợp |
+| **HPA** | Scale pod theo metric |
+| **PVC** | Yêu cầu persistent storage |
+
+Kubernetes Secret không nên bị hiểu là "đã an toàn tuyệt đối". Secret được base64 encode khi manifest hiển thị; việc mã hóa at rest, RBAC, audit, external secret manager phụ thuộc cấu hình cluster.
+
+### Probes
+
+| Probe | Dùng để |
+|-------|---------|
+| **Liveness** | Process kẹt/chết thì restart |
+| **Readiness** | Pod đã sẵn sàng nhận traffic chưa |
+| **Startup** | App start chậm, tránh liveness kill quá sớm |
+
+Readiness rất quan trọng trong rollout. Pod sống nhưng chưa connect DB/cache hoặc chưa warm up thì không nên nhận traffic.
+
+### Requests và limits
+
 ```yaml
 resources:
-  requests:        # Kubernetes dùng để schedule pod lên node phù hợp
-    cpu: "250m"    # 250 millicores = 0.25 CPU
+  requests:
+    cpu: "250m"
     memory: "256Mi"
-  limits:          # Pod bị kill nếu vượt memory limit (OOMKilled)
-    cpu: "500m"    # CPU throttled nếu vượt, không bị kill
+  limits:
+    cpu: "500m"
     memory: "512Mi"
 ```
-→ Không set requests/limits hợp lý → scheduler khó phân bổ tài nguyên, một pod lỗi có thể gây ảnh hưởng pod khác. Với memory, limit giúp chặn pod chiếm quá nhiều RAM nhưng có thể gây OOMKilled; với CPU, limit quá thấp có thể tạo throttling và làm latency xấu. Cần đo workload để đặt số phù hợp.
 
-**Kubernetes Networking:**
-```
-Pod → Service (ClusterIP) → Pod target (kube-proxy routing)
-Client → LoadBalancer → NodePort → Service → Pod
-Client → Ingress (L7 routing by URL/host) → Service → Pod
-```
+Requests giúp scheduler đặt pod lên node phù hợp. Limits giới hạn tài nguyên pod được dùng.
 
-### CI/CD Pipeline
+Lưu ý:
 
-```
-Code commit → [CI: build + test] → [CD: deploy to staging] → [Manual gate] → [CD: deploy to prod]
-```
+- Memory vượt limit thường dẫn tới OOM kill.
+- CPU limit có thể gây throttling và làm latency xấu.
+- Requests quá thấp làm node bị overcommit.
+- Requests quá cao làm lãng phí capacity.
 
-- **Feature flags:** Deploy code nhưng chưa bật tính năng → decouple deploy và release
-- **Infrastructure as Code:** Terraform, Helm — version control cho infrastructure
+Đặt số bằng đo đạc workload, không copy từ template.
 
-**GitOps:**
-```
-Truyền thống: Engineer chạy "kubectl apply" trực tiếp lên cluster
-              → Không có audit trail, ai đã apply gì, khi nào?
+### 3. CI/CD
 
-GitOps:       Git repo = source of truth cho cluster state
-              ArgoCD/Flux watch repo → auto-sync vào cluster
-              → Mọi thay đổi = pull request → reviewed → merged → auto-deployed
-              → Rollback = git revert → auto-applied
-```
-
-**Database Migrations trong CI/CD:**
-```
-Sai: Ứng dụng tự chạy migration khi start → nhiều pods race nhau
-Đúng: Migration chạy trong CI/CD step riêng, trước khi deploy
-
-Rule: Migrations phải backward-compatible với version cũ
-  → Thêm column: add nullable first → backfill → add NOT NULL sau
-  → Xóa column: remove from code first → deploy → remove column sau
-  → Rename column: add new column → dual-write → migrate → remove old
-```
-
-### Database Backup Strategy
+Pipeline cơ bản:
 
 ```
-RPO = Recovery Point Objective = tối đa bao nhiêu data mất được?
-RTO = Recovery Time Objective = tối đa bao lâu để recover?
-
-Strategy phổ biến:
-  Full backup: hàng tuần (baseline)
-  Incremental backup: hàng ngày (changes từ full backup)
-  WAL archiving/binlog: liên tục (point-in-time recovery)
-
-Ví dụ: RPO = 1 giờ
-→ WAL archive mỗi giờ → nếu crash: restore latest backup + replay WAL
-
-Test backups thường xuyên! Backup không tested = không có backup.
+Commit
+  -> build
+  -> test
+  -> security/dependency checks
+  -> build image/artifact
+  -> deploy staging
+  -> approval/automated gate
+  -> deploy production
+  -> post-deploy verification
 ```
+
+Điểm quan trọng:
+
+- Artifact immutable.
+- Config tách khỏi code.
+- Rollback plan rõ.
+- Migration plan rõ.
+- Observability gắn với release version.
+
+### 4. GitOps
+
+GitOps dùng Git làm source of truth cho desired state.
+
+```
+Pull request thay đổi manifest/Helm/Kustomize
+Merge vào main
+Argo CD/Flux sync cluster về state trong Git
+Rollback = git revert
+```
+
+Ưu điểm:
+
+- Audit trail.
+- Review trước khi apply.
+- Drift detection.
+- Rollback rõ.
+
+Đánh đổi:
+
+- Secret management cần tích hợp đúng.
+- Emergency change ngoài Git phải reconcile.
+- Team cần kỷ luật repository/environment.
+
+### 5. Database migrations
+
+Migration nguy hiểm vì app version cũ/mới có thể chạy song song.
+
+Quy tắc expand/contract:
+
+```
+1. Expand: thêm schema backward-compatible
+2. Deploy code đọc/ghi được cả cũ và mới
+3. Backfill dữ liệu
+4. Switch read/write sang schema mới
+5. Contract: xóa schema cũ sau khi chắc chắn không còn dùng
+```
+
+Ví dụ rename column:
+
+```
+Không làm ngay:
+  RENAME COLUMN name TO full_name
+
+An toàn hơn:
+  add full_name nullable
+  deploy dual-write name + full_name
+  backfill full_name
+  deploy read full_name
+  ngừng dùng name
+  sau một thời gian mới drop name
+```
+
+Không nên để nhiều pod app tự chạy migration khi start nếu migration không được lock/điều phối rõ. Tốt hơn là chạy migration như một bước deploy được kiểm soát.
+
+### 6. Backup và restore
+
+Backup chưa test restore thì chưa thể tin.
+
+Khái niệm:
+
+| Khái niệm | Nghĩa |
+|-----------|------|
+| **RPO** | Mất tối đa bao nhiêu dữ liệu |
+| **RTO** | Phục hồi trong bao lâu |
+| **PITR** | Point-in-time recovery |
+
+Chiến lược thường gồm:
+
+- full backup,
+- incremental/differential backup,
+- WAL/binlog archiving cho PITR,
+- backup encryption,
+- retention policy,
+- restore drill định kỳ.
+
+Phải test:
+
+- restore ra environment riêng,
+- data có đọc được không,
+- app có chạy được không,
+- thời gian restore có đạt RTO không.
+
+### 7. Multi-region
+
+| Mô hình | Hợp khi | Đánh đổi |
+|---------|---------|----------|
+| **Active-passive** | DR, failover sang region dự phòng | RTO phụ thuộc failover, region phụ có thể lạnh |
+| **Active-active** | User toàn cầu, latency thấp, availability cao | Conflict, consistency, routing phức tạp |
+| **Read replicas multi-region** | Đọc gần user | Stale read, write vẫn về primary |
+
+Multi-region không chỉ là bật thêm region. Cần data replication, DNS/traffic routing, failover test, compliance/data residency và runbook.
+
+### Checklist
+
+- [ ] Deployment có rollback thật không?
+- [ ] Version cũ/mới có chạy song song an toàn không?
+- [ ] Canary có abort condition dựa trên metric user không?
+- [ ] Probes có phân biệt liveness/readiness/startup không?
+- [ ] Requests/limits dựa trên đo đạc chưa?
+- [ ] Migration có backward-compatible không?
+- [ ] Backup restore đã test chưa?
+- [ ] Secret có được quản lý và audit đúng không?
+- [ ] Multi-region failover đã diễn tập chưa?
+
+### Kết luận
+
+Deployment tốt giảm rủi ro thay đổi. Infrastructure tốt làm trạng thái hệ thống có thể tái tạo, quan sát và phục hồi. Phần khó không phải viết YAML, mà là đảm bảo rollout, migration, rollback và restore đều hoạt động khi có sự cố thật.
 
 ---
 

@@ -2,95 +2,163 @@
 
 ## 29. Rate Limiting
 
-> **TL;DR:** Rate limiting kiểm soát số requests/client trong khoảng thời gian để bảo vệ hệ thống khỏi abuse và DDoS. Token Bucket phù hợp khi cho phép burst, Sliding Window Counter là default tốt khi muốn giới hạn mượt hơn Fixed Window. Dùng Redis với thao tác atomic/Lua script cho implementation đơn giản, hiệu quả. Áp dụng theo nhiều tầng: CDN → API Gateway → Service.
+> **TL;DR:** Rate limiting giới hạn request theo user/IP/API key/tenant để bảo vệ hệ thống khỏi abuse, brute force và overload. Token bucket cho phép burst ngắn. Leaky bucket làm output đều hơn. Fixed window đơn giản nhưng có boundary spike. Sliding window/log chính xác hơn nhưng tốn memory hơn. Trong distributed system, cần store chung như Redis hoặc rate limiter ở gateway/CDN; nếu store lỗi phải chọn fail open hay fail close theo mức rủi ro endpoint.
 
-Kiểm soát số requests/client trong khoảng thời gian. Mục đích: bảo vệ khỏi abuse, DDoS, đảm bảo fair usage.
+Rate limiting không thay thế WAF, CDN hoặc DDoS protection, nhưng là lớp quan trọng để bảo vệ API và tài nguyên đắt.
 
-Rate limiting không thay thế WAF/CDN/DDoS protection, nhưng là lớp phòng thủ quan trọng để bảo vệ API và tài nguyên đắt như login, search, payment, SMS/email.
+### Rate limit dùng để làm gì?
+
+- Chống brute force login/OTP.
+- Giới hạn API public theo plan.
+- Bảo vệ endpoint đắt như search/report/export.
+- Giảm blast radius khi client bug gửi request quá nhiều.
+- Fair usage giữa tenants/users.
 
 ### Thuật toán
 
-**Token Bucket:** Bucket chứa tối đa N tokens. Mỗi giây thêm R tokens. Mỗi request dùng 1 token. Hết token → reject.
-- Cho phép **burst** (dùng hết tokens tích lũy)
-- Phổ biến nhất (AWS API Gateway dùng)
+| Thuật toán | Cách nghĩ | Hợp khi | Điểm đau |
+|-----------|-----------|---------|----------|
+| **Fixed window** | Đếm request trong từng window cố định | Đơn giản | Boundary spike |
+| **Sliding log** | Lưu timestamp từng request | Chính xác | Tốn memory khi traffic lớn |
+| **Sliding window counter** | Ước lượng bằng current + previous window | Cân bằng memory/độ chính xác | Không chính xác tuyệt đối |
+| **Token bucket** | Token refill theo tốc độ, request tiêu token | Cho phép burst | Cần tính refill đúng |
+| **Leaky bucket** | Queue rò ra tốc độ cố định | Bảo vệ downstream cần rate đều | Không linh hoạt với burst |
 
-**Leaky Bucket:** Requests vào bucket, "nhỏ giọt" ra ở tốc độ cố định. Bucket đầy → reject.
-- Output rate tuyệt đối ổn định
-- Không cho phép burst
-
-**Fixed Window Counter:** Đếm trong mỗi window (1 phút). Reset về 0 ở đầu window mới.
-- Vấn đề **boundary attack:** Gửi N request cuối window + N request đầu window = 2N trong 1 giây.
-
-**Sliding Window Counter (Default tốt trong nhiều hệ thống):**
-```
-rate = prev_window_count × overlap_ratio + current_window_count
-```
-- Gần chính xác như sliding log, dùng ít memory
-
-| Thuật toán | Khi dùng |
-|-----------|----------|
-| Token Bucket | Cho phép burst ngắn, API public |
-| Leaky Bucket | Muốn output rate đều, bảo vệ downstream yếu |
-| Fixed Window | Đơn giản, chấp nhận boundary spike |
-| Sliding Window Counter | Cân bằng giữa độ chính xác và memory |
-
-### Implementation với Redis
+### Fixed window boundary problem
 
 ```
-Request đến → Redis INCR "rate:{user_id}:{minute}" → count
-                      nếu count == 1 thì EXPIRE key
-              Count > limit? → Reject 429
+Limit: 100 req/min
+
+12:00:59 -> 100 requests
+12:01:00 -> 100 requests
+
+Trong 1 giây có thể có 200 requests
 ```
 
-`INCR` và `EXPIRE` nên nằm trong Lua script hoặc transaction để tránh case process crash sau `INCR` nhưng trước `EXPIRE`, làm key sống mãi. Với Sliding Window Counter, script thường đọc cả current window và previous window rồi tính weighted count.
+Nếu endpoint nhạy cảm, fixed window có thể quá thô.
 
-**Tầng áp dụng:**
+### Token bucket
+
 ```
-Client → CDN (global limit) → API Gateway (per-route limit) → Service (per-user limit)
-```
+capacity = 100 tokens
+refill = 10 tokens/second
+request cost = 1 token
 
-### Distributed Rate Limiting (Multi-server)
-
-Vấn đề: Sliding window counter lưu trong 1 Redis node — nếu dùng nhiều API servers:
-- Server 1 và Server 2 đều nhận request của user X
-- Mỗi server đọc Redis độc lập → count đúng (vì dùng cùng Redis key)
-- Nhưng: nếu Redis down → fail open hay fail close?
-
-**Giải pháp thực tế:**
-```
-Fail open: Nếu Redis không available → allow request (giữ availability)
-Fail close: Nếu Redis không available → reject request (giữ safety)
-
-Chọn fail open cho UX-critical (search, read operations)
-Chọn fail close cho safety-critical (payment, auth attempts)
+Nếu bucket còn token -> allow
+Nếu hết token -> reject/throttle
 ```
 
-**Redis Cluster rate limiting:**
-- Hash user_id → đến đúng Redis node
-- Không cần cross-node coordination
-- Dùng Lua script để `INCR`, set TTL, đọc previous window và quyết định allow/reject một cách atomic
+Token bucket hợp cho API public vì cho phép burst ngắn nhưng vẫn giới hạn tốc độ trung bình.
 
-### Thiết kế key và limit
+### Redis implementation
+
+Redis thường được dùng vì atomic operations và latency thấp.
+
+Fixed window đơn giản:
+
+```
+key = rate:{user_id}:{minute}
+INCR key
+EXPIRE key nếu mới tạo
+count > limit -> 429
+```
+
+`INCR` và `EXPIRE` nên nằm trong Lua script/transaction để tránh key không có TTL nếu process crash giữa hai lệnh.
+
+Sliding window counter thường đọc current window và previous window, sau đó tính weighted count.
+
+### Distributed rate limiting
+
+Nếu mỗi app server tự đếm trong memory:
+
+```
+Server A allow 100 req/min
+Server B allow 100 req/min
+Server C allow 100 req/min
+
+Tổng có thể thành 300 req/min
+```
+
+Cần một điểm đếm chung:
+
+- CDN/edge rate limit.
+- API gateway.
+- Redis/cluster store.
+- Service-level limiter cho endpoint đặc biệt.
+
+### Fail open vs fail close
+
+Khi Redis/rate-limit store lỗi:
+
+| Cách | Nghĩa | Hợp khi |
+|------|------|---------|
+| **Fail open** | Cho request đi qua | Endpoint đọc/UX quan trọng, abuse không quá nguy hiểm |
+| **Fail close** | Reject request | Login, payment, OTP, endpoint dễ abuse |
+| **Local fallback** | Dùng limiter local tạm thời | Cân bằng availability và protection |
+
+Không có default đúng cho mọi endpoint.
+
+### Key design
 
 Rate limit thường cần nhiều chiều:
 
 ```
-Per IP:        chống bot đơn giản
-Per user:      fair usage sau khi login
-Per API key:   giới hạn khách hàng/tenant
-Per route:     /login chặt hơn /feed
-Global limit:  bảo vệ toàn hệ thống khi traffic spike
+Per IP
+Per user
+Per API key
+Per tenant
+Per route
+Global system limit
 ```
 
-Response nên trả `429 Too Many Requests` kèm `Retry-After` nếu client có thể retry sau.
+Ví dụ:
+
+| Endpoint | Limit dimension |
+|----------|-----------------|
+| Login | IP + username/account |
+| OTP/SMS | phone/user + global provider quota |
+| Search | user/API key + route |
+| Payment | user/account + risk score |
+| Public API | API key/tenant + plan |
+
+### Response contract
+
+Trả `429 Too Many Requests`.
+
+Có thể thêm headers:
+
+```http
+Retry-After: 30
+X-RateLimit-Limit: 100
+X-RateLimit-Remaining: 0
+X-RateLimit-Reset: 1710000000
+```
+
+Header cụ thể tùy API, nhưng client cần biết có nên retry không và khi nào.
 
 ### Pitfalls
 
-- Chỉ limit theo IP: nhiều user sau NAT chung IP có thể bị ảnh hưởng.
-- Chỉ limit ở app server local memory: nhiều app servers → mỗi server đếm riêng → vượt limit tổng.
-- Fail close mọi endpoint khi Redis lỗi: hệ thống có thể tự gây outage.
-- Không có observability: không biết đang block abuse hay block user thật.
+- Chỉ limit theo IP: NAT/proxy có thể làm nhiều user bị chung quota.
+- Không limit login/OTP/password reset.
+- Không có global limit khi downstream provider có quota.
+- App server local limiter trong hệ nhiều instance.
+- Fail close toàn bộ API khi Redis lỗi.
+- Không đo số request bị limit, không biết block abuse hay user thật.
+
+### Checklist
+
+- [ ] Limit theo dimension nào: IP, user, tenant, API key?
+- [ ] Thuật toán có cho burst không?
+- [ ] Endpoint này fail open hay fail close?
+- [ ] Redis/script operation có atomic không?
+- [ ] Có global/provider quota không?
+- [ ] Response `429` có `Retry-After` không?
+- [ ] Có metrics cho allowed/blocked/throttled không?
+
+### Kết luận
+
+Rate limiting là control về fairness và overload. Thiết kế tốt phải theo từng endpoint: login khác search, payment khác feed. Đừng chỉ đặt một limit toàn hệ thống rồi coi là xong.
 
 ---
 
-[← Trang chủ](../README.md) | [30. Real-time Communication →](./30-realtime-communication.md)
+[← 28. Architecture Decision Making](../part4-advanced-architecture/28-architecture-decisions.md) | [30. Real-time Communication →](./30-realtime-communication.md)

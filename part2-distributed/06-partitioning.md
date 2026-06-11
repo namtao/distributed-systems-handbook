@@ -4,118 +4,274 @@
 
 ## 6. Partitioning (Sharding) — Phân mảnh dữ liệu
 
-> **TL;DR:** Partitioning chia dữ liệu ra nhiều nodes khi một node không đủ sức chứa hoặc phục vụ. Hai chiến lược chính là key range (dễ range query, dễ hotspot) và hash (phân bố đều, mất range query). Consistent hashing giải quyết vấn đề rebalancing khi thêm/xóa node. Chọn shard key đúng là quyết định quan trọng nhất — sai shard key có thể tạo hotspot và khiến migration rất tốn kém.
+> **TL;DR:** Partitioning chia dữ liệu thành nhiều mảnh để một node không phải chứa và phục vụ toàn bộ dữ liệu. Range partitioning giữ được range query nhưng dễ hotspot. Hash partitioning phân phối đều hơn nhưng làm range query khó hơn. Chọn shard key là quyết định quan trọng nhất: shard key tốt phải phân bố đều, xuất hiện trong query chính và hạn chế cross-shard transaction.
 
-**Khi nào cần:** Dữ liệu quá lớn hoặc load quá cao cho 1 node.
+Replication tạo nhiều bản sao của cùng dữ liệu. Partitioning thì chia dữ liệu thành nhiều phần khác nhau.
 
-Partitioning khác replication:
-- **Replication** tạo nhiều bản sao của cùng dữ liệu để tăng availability/read throughput.
-- **Partitioning** chia dữ liệu thành các mảnh khác nhau để mỗi node chỉ giữ một phần.
-
-Trong thực tế hai kỹ thuật thường đi cùng nhau: mỗi partition lại có nhiều replicas.
-
-### Partitioning by Key Range
-
-Chia theo khoảng giá trị:
 ```
-Shard A: user_id 1 – 1,000,000
-Shard B: user_id 1,000,001 – 2,000,000
-...
+Replication:
+  Node A: users 1..100
+  Node B: users 1..100
+  Node C: users 1..100
+
+Partitioning:
+  Node A: users 1..33
+  Node B: users 34..66
+  Node C: users 67..100
 ```
 
-Giống bộ từ điển bách khoa — mỗi cuốn một dải chữ cái.
+Thực tế thường kết hợp cả hai: mỗi partition có nhiều replicas.
 
-**Ưu điểm:** Range queries hiệu quả.
-**Nhược điểm:** Hot spots — nếu key là timestamp, tất cả writes đổ vào shard hôm nay.
+### Khi nào cần partitioning?
 
-### Partitioning by Hash
+- Dữ liệu quá lớn cho một máy.
+- Write/read load quá cao cho một máy.
+- Muốn đặt dữ liệu gần user theo region.
+- Muốn cô lập tenant hoặc workload lớn.
+
+Partitioning không nên là phản xạ đầu tiên. Nó làm query, transaction, migration và vận hành khó hơn. Nếu một database đơn với index tốt vẫn đáp ứng được, hãy giữ đơn giản.
+
+### So sánh nhanh
+
+| Cách chia | Mạnh nhất khi | Điểm đau |
+|-----------|---------------|----------|
+| **Range-based** | Range query, scan theo thứ tự | Hotspot nếu key tăng đơn điệu hoặc phân bố lệch |
+| **Hash-based** | Phân phối đều theo key | Mất locality/range query |
+| **Directory-based** | Cần mapping linh hoạt key -> shard | Directory metadata là thành phần quan trọng cần HA |
+| **Geo-based** | Dữ liệu gắn với vùng địa lý | Load không đều, cross-region query phức tạp |
+
+### 1. Range Partitioning
+
+Chia dữ liệu theo khoảng giá trị.
+
+```
+Shard A: user_id 1        -> 1,000,000
+Shard B: user_id 1,000,001 -> 2,000,000
+Shard C: user_id 2,000,001 -> 3,000,000
+```
+
+**Hợp khi:**
+
+- Cần range query: `WHERE created_at BETWEEN ...`.
+- Cần scan theo thứ tự key.
+- Dữ liệu phân bố tương đối đều hoặc có cơ chế split range tự động.
+
+**Điểm đau: hotspot**
+
+Nếu key là timestamp hoặc auto-increment id, tất cả write mới có thể dồn vào range cuối cùng.
+
+```
+Shard Today: toàn bộ writes hôm nay
+Shard Yesterday: gần như chỉ reads
+Shard Older: lạnh
+```
+
+Cách giảm:
+
+- Thêm bucket/hash prefix.
+- Split range động.
+- Dùng composite key như `(tenant_id, time_bucket)` hoặc `(hash(device_id), time_bucket)`.
+
+### 2. Hash Partitioning
+
+Hash key rồi map vào shard.
 
 ```python
-shard = hash(key) % number_of_shards
+shard = hash(user_id) % number_of_shards
 ```
 
-**Ưu điểm:** Phân bố đều, không hot spots.
-**Nhược điểm:** Mất range queries; thêm/xóa shard → hầu hết keys phải di chuyển.
+**Hợp khi:**
 
-**Consistent Hashing:** Vòng tròn 0–360°. Nodes và keys đều đặt trên vòng. Key thuộc về node gần nhất theo chiều kim đồng hồ. Thêm node → chỉ keys trong khoảng của node đó di chuyển (không phải tất cả).
+- Query chính là lookup theo key.
+- Muốn phân phối đều.
+- Không cần scan theo thứ tự key.
 
-### Chiến lược Sharding thực tế
+**Điểm đau:**
 
-| Chiến lược | Mô tả | Ưu điểm | Nhược điểm |
-|-----------|--------|---------|-----------|
-| **Range-based** | Chia theo khoảng giá trị | Dễ range query | Hotspot nếu data không đều |
-| **Hash-based** | `hash(key) % N` | Phân bố đều | Mất range query |
-| **Directory-based** | Bảng tra cứu key → shard | Linh hoạt | Metadata phức tạp; directory phải được replicate/cache cẩn thận |
-| **Geo-based** | Chia theo vùng địa lý | Giảm latency | Phân bố không đều |
+- Range query theo key gốc không còn tự nhiên.
+- Nếu dùng `hash(key) % N`, thêm/xóa shard làm rất nhiều key đổi shard.
 
-> **Chọn shard key đúng là quan trọng nhất:** cần phân bố đều, thường xuất hiện trong queries, không tạo hot spots, và hạn chế cross-shard transaction/query.
+Ví dụ:
 
-**Ví dụ chọn shard key:**
+```
+N = 10: shard = hash(key) % 10
+N = 11: shard = hash(key) % 11
 
-| Bài toán | Shard key hợp lý | Vì sao |
+Phần lớn keys đổi kết quả modulo -> phải move rất nhiều data
+```
+
+### Consistent Hashing và Virtual Nodes
+
+Consistent hashing đặt node và key lên một vòng hash. Key thuộc về node kế tiếp theo chiều kim đồng hồ.
+
+```
+hash ring:
+  key K -> node B
+
+Thêm node D:
+  chỉ một đoạn key gần D phải di chuyển
+```
+
+Để load đều hơn, mỗi physical node thường có nhiều **virtual nodes/tokens** trên vòng. Khi thêm node mới, nó nhận một số token range từ các node cũ thay vì làm cả cluster xáo trộn.
+
+Consistent hashing giảm lượng data phải di chuyển, nhưng không làm rebalancing biến mất. Vẫn cần copy data, rebuild replicas và theo dõi load nền.
+
+### 3. Directory-Based Partitioning
+
+Directory là bảng metadata cho biết key nằm ở shard nào.
+
+```
+tenant_a -> shard_01
+tenant_b -> shard_02
+tenant_big -> shard_09
+```
+
+**Hợp khi:**
+
+- Multi-tenant SaaS cần move tenant lớn sang shard riêng.
+- Muốn kiểm soát placement thủ công.
+- Shard key không map được bằng công thức đơn giản.
+
+**Đánh đổi:**
+
+- Directory phải highly available.
+- App cần cache metadata nhưng phải invalidate đúng.
+- Move tenant cần quy trình migration rõ.
+
+### Chọn shard key
+
+Shard key tốt thường có 4 đặc điểm:
+
+1. **Phân bố đều:** tránh một shard nóng hơn hẳn.
+2. **Xuất hiện trong query chính:** để route request tới đúng shard.
+3. **Ít cần cross-shard transaction:** dữ liệu thường thao tác cùng nhau nên nằm cùng shard.
+4. **Tương đối ổn định:** đổi shard key sau này rất tốn kém.
+
+Ví dụ:
+
+| Bài toán | Shard key hợp lý | Lý do |
 |---------|------------------|-------|
-| Multi-tenant SaaS | `tenant_id` | Query thường theo tenant, dễ cô lập khách hàng lớn |
-| Chat messages | `conversation_id` | Load/read theo cuộc trò chuyện |
-| User profile | `user_id` | Truy cập trực tiếp theo user |
-| Time-series raw events | hash của `device_id` + time bucket | Tránh mọi write đổ vào partition "hiện tại" |
+| User profile | `user_id` | Lookup theo user |
+| Multi-tenant SaaS | `tenant_id` hoặc directory theo tenant | Query thường theo tenant, dễ cô lập tenant lớn |
+| Chat messages | `conversation_id` + time bucket nếu cần | Read thường theo cuộc trò chuyện |
+| Time-series events | hash của `device_id` + time bucket | Tránh toàn bộ write dồn vào bucket thời gian hiện tại |
+| Orders | `merchant_id` hoặc `user_id` tùy query chính | Chọn theo access pattern quan trọng nhất |
 
-Shard key xấu thường là key tăng đơn điệu như timestamp hoặc auto-increment id, vì write mới nhất sẽ dồn vào cùng một shard.
+Không có shard key đúng tuyệt đối. Shard key tốt cho query này có thể tệ cho query khác.
 
-### Secondary Indexes trên Partitioned Data
+### Secondary Index trên dữ liệu đã partition
 
-Secondary index (index trên field không phải shard key) phức tạp hơn vì data không được partition theo secondary index.
+Secondary index là index trên field không phải shard key, ví dụ data shard theo `user_id` nhưng query theo `email` hoặc `color`.
 
-**Local Index (document-based):**
+Có hai cách chính.
+
+**Local index**
+
+Mỗi shard tự giữ index cho dữ liệu của mình.
+
 ```
-Shard A: cars với price < 20,000
-  Local index: color=red → [car:1, car:5, car:9]
+Shard A:
+  local index color=red -> [item:1, item:9]
 
-Shard B: cars với price 20,000 – 50,000
-  Local index: color=red → [car:2, car:8]
+Shard B:
+  local index color=red -> [item:2]
 
-Query: SELECT * WHERE color='red'
-→ Phải hỏi TẤT CẢ shards và merge kết quả (scatter/gather)
-→ Dùng trong: Elasticsearch, Cassandra local indexes
-```
-
-**Global Index (term-based):**
-```
-Index được partition riêng theo term:
-  color A-M → Shard Index-1: red → [car:1, car:5, car:2, car:8]
-  color N-Z → Shard Index-2: white → [car:3, car:7]
-
-Query: SELECT * WHERE color='red'
-→ Hỏi đúng Shard Index-1 → nhận list car IDs → fetch từ data shards
-→ Ít nodes hơn, nhưng writes phức tạp hơn (phải update nhiều index shards)
+Query color=red:
+  hỏi tất cả shards -> merge kết quả
 ```
 
-### Rebalancing — Thêm/Xóa Nodes
+Ưu điểm: write đơn giản hơn vì chỉ update shard chứa data.
 
-**Vấn đề:** Thêm node mới → phải di chuyển data từ các nodes cũ sang node mới.
+Nhược điểm: query không có shard key phải scatter/gather qua nhiều shard.
 
-**Cách tệ — hash mod N:**
+**Global index**
+
+Index được partition riêng theo field index.
+
 ```
-10 nodes: user:1 → node 1%10 = 1
-Thêm 1 node (11 nodes): user:1 → node 1%11 = 1  ✅ (may mắn)
-user:2 → cũ: 2%10=2, mới: 2%11=2  ✅
-user:10 → cũ: 10%10=0, mới: 10%11=10  ❌ phải move!
-→ Hầu hết keys phải di chuyển → rất tốn kém
+Global index by email:
+  hash(email) -> index shard
+  email -> user_id -> data shard
 ```
 
-**Cách tốt — Fixed number of partitions:**
-```
-Tạo nhiều partitions (1000) cho ít nodes (10):
-  → Mỗi node chịu 100 partitions
-  Thêm 1 node:
-  → Mỗi node cũ nhường 10 partitions → node mới có 90 partitions
-  → Chỉ 10% data di chuyển, không phải toàn bộ
-```
-→ Dùng trong Elasticsearch, Riak, Couchbase.
+Ưu điểm: query theo secondary field có thể đi tới ít shard hơn.
 
-**Automatic vs Manual Rebalancing:**
-- **Automatic:** Ít thao tác tay nhưng cần guardrail — nếu node chậm do GC mà cluster tự di chuyển nhiều data, tải nền có thể làm sự cố nặng hơn.
-- **Manual** (Couchbase): Chậm hơn nhưng an toàn — operator kiểm soát khi nào và di chuyển bao nhiêu.
+Nhược điểm: write phức tạp hơn vì phải update data shard và index shard; consistency giữa data và index cần được quản lý.
+
+### Cross-Shard Query và Transaction
+
+Khi query chạm nhiều shard, hệ thống phải fan out request rồi merge kết quả.
+
+```
+SELECT * FROM orders WHERE status = 'PENDING'
+
+Nếu status không phải shard key:
+  -> hỏi shard 1
+  -> hỏi shard 2
+  -> hỏi shard 3
+  -> merge/sort/paginate
+```
+
+Điểm đau:
+
+- Latency bị kéo bởi shard chậm nhất.
+- Pagination/sort global khó.
+- Partial failure: một shard timeout thì trả gì?
+- Transaction nhiều shard cần 2PC hoặc saga/compensation.
+
+Rule thực tế: **thiết kế query quan trọng để đi vào một shard càng nhiều càng tốt.**
+
+### Rebalancing
+
+Rebalancing là di chuyển dữ liệu khi thêm/xóa node hoặc khi load lệch.
+
+Các chiến lược phổ biến:
+
+| Chiến lược | Cách làm | Đánh đổi |
+|------------|----------|----------|
+| **Hash mod N** | `hash(key) % N` | Đơn giản nhưng thêm node làm nhiều key đổi shard |
+| **Fixed partitions** | Tạo nhiều partition logical hơn số node | Move partition giữa node dễ hơn |
+| **Consistent hashing** | Move một phần key range trên hash ring | Cần token/vnode và balancing logic |
+| **Directory** | Update mapping key/tenant -> shard | Linh hoạt nhưng metadata phức tạp |
+
+Fixed partitions:
+
+```
+1000 logical partitions
+10 nodes -> mỗi node ~100 partitions
+Thêm node thứ 11 -> move một số partitions sang node mới
+```
+
+Cách này tránh phải remap từng key riêng lẻ.
+
+### Automatic vs Manual Rebalancing
+
+**Automatic rebalancing** giảm thao tác tay nhưng cần guardrail. Nếu một node chậm tạm thời mà cluster tự move quá nhiều data, rebalancing có thể làm sự cố nặng hơn.
+
+**Manual/operator-driven rebalancing** chậm hơn nhưng kiểm soát tốt hơn trong hệ thống quan trọng.
+
+Guardrail nên có:
+
+- Giới hạn bandwidth/disk I/O cho rebalance.
+- Không move quá nhiều partition cùng lúc.
+- Theo dõi latency, error rate, replica health.
+- Có cách pause/rollback.
+
+### Checklist chọn partitioning
+
+| Câu hỏi | Vì sao quan trọng |
+|---------|-------------------|
+| Query chính luôn có shard key không? | Nếu không, sẽ scatter/gather thường xuyên |
+| Shard key có hotspot không? | Hot shard làm cả hệ thống chậm |
+| Có cần transaction nhiều shard không? | Đây là vùng rất phức tạp |
+| Secondary index cần local hay global? | Quyết định read/write complexity |
+| Rebalancing chạy thế nào khi thêm node? | Tránh migration lớn ngoài dự kiến |
+| Tenant/key lớn bất thường xử lý sao? | Cần split hoặc isolate hot tenant/key |
+
+### Kết luận
+
+Partitioning giúp scale dữ liệu và throughput, nhưng chi phí là complexity. Quyết định quan trọng nhất không phải dùng thuật toán nào, mà là chọn shard key khớp với access pattern thật.
 
 ---
 
-[← Replication](./05-replication.md) | [Tiếp theo: Transactions →](./07-transactions.md)
+[← 5. Replication](./05-replication.md) | [7. Transactions & Isolation →](./07-transactions.md)

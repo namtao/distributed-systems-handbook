@@ -4,107 +4,209 @@
 
 ## 28. Architecture Decision Making
 
-> **TL;DR:** ADR (Architecture Decision Record) document hóa mọi quyết định kiến trúc quan trọng — context, lựa chọn, lý do, và hậu quả — để team tương lai hiểu tại sao hệ thống được xây dựng như vậy. Trade-off framework buộc bạn liệt kê options, criteria, evaluation trước khi quyết định. NFR checklist đảm bảo không bỏ sót yêu cầu phi chức năng. Nhận biết và tránh các anti-pattern kiến trúc phổ biến — đặc biệt Distributed Monolith và Premature Optimization.
+> **TL;DR:** Architecture tốt là chuỗi quyết định có context, trade-off và hậu quả rõ ràng. ADR ghi lại quyết định quan trọng để người sau hiểu vì sao hệ thống được xây như vậy. Decision framework giúp so sánh option theo tiêu chí thay vì cảm tính. NFR checklist đảm bảo không bỏ sót latency, availability, durability, security, cost và maintainability. Anti-pattern lớn nhất là quyết định công nghệ trước khi hiểu requirement.
 
-### ADR (Architecture Decision Record)
+Kiến trúc không chỉ là diagram. Nó là tập quyết định khó đảo ngược.
 
-Document hóa mọi quyết định kiến trúc quan trọng.
+Ví dụ:
+
+- Chọn PostgreSQL hay Dynamo-style store?
+- Tách service hay giữ modular monolith?
+- Dùng Kafka hay queue đơn giản?
+- Multi-region active-active hay active-passive?
+- Strong consistency hay eventual consistency?
+
+Mỗi quyết định đều có context. Nếu context biến mất, người sau dễ "sửa" sai.
+
+### 1. ADR — Architecture Decision Record
+
+ADR là tài liệu ngắn ghi lại một quyết định kiến trúc.
+
+Template:
 
 ```markdown
 # ADR-001: Chọn PostgreSQL làm primary database
 
-## Status: Accepted
+## Status
+Accepted
 
 ## Context
-Cần lưu trữ giao dịch tài chính: ACID, JOIN phức tạp, schema ổn định.
+Hệ thống cần lưu order/payment với transaction, unique constraint,
+query linh hoạt và audit rõ.
 
 ## Decision
-PostgreSQL thay vì MongoDB.
+Dùng PostgreSQL làm primary database cho core transaction data.
 
 ## Consequences
-+ ACID đảm bảo nhất quán giao dịch
-+ Schema enforcement tránh data sai format
-- Cần thiết kế schema trước, ít flexible
-- Khó scale horizontal hơn MongoDB
+Positive:
+- ACID transaction và constraint mạnh.
+- Query linh hoạt cho nghiệp vụ ban đầu.
+- Team đã có kinh nghiệm vận hành.
+
+Negative:
+- Scale ngang cần thiết kế shard/partition cẩn thận nếu data lớn.
+- Một số workload search/analytics cần storage phụ.
+
+## Alternatives Considered
+- MongoDB: linh hoạt document, nhưng invariant/order/payment phức tạp hơn.
+- Dynamo-style key-value: scale theo key tốt, nhưng query linh hoạt kém hơn.
 ```
 
-**Khi nào viết ADR:** Quyết định ảnh hưởng nhiều team, hard-to-reverse, dùng công nghệ/pattern mới.
+### Khi nào viết ADR?
 
-### ADR thêm ví dụ
+Viết ADR khi quyết định:
 
-**ADR-002: Dùng Kafka cho async communication**
-```markdown
-## Context
-OrderService cần notify InventoryService và NotificationService khi có order mới.
-Sync HTTP calls tạo temporal coupling — nếu downstream down, order fail.
+- khó đảo ngược,
+- ảnh hưởng nhiều team,
+- thay đổi data model,
+- thêm technology/pattern mới,
+- ảnh hưởng security/compliance,
+- tạo operational burden,
+- thay đổi public API/contract.
 
-## Decision
-Kafka làm message broker cho tất cả inter-service async communication.
+Không cần ADR cho mọi config nhỏ.
 
-## Consequences
-+ Loose coupling — OrderService không biết consumers
-+ At-least-once delivery với retention để replay
-- Cần maintain Kafka cluster (Confluent Cloud giảm operational burden)
-- Consumer phải idempotent
-- Thêm complexity cho local development (docker-compose)
-```
+### 2. Status của ADR
 
-**ADR-003: Chọn Saga Orchestration thay vì Choreography**
-```markdown
-## Context
-Order flow span 4 services: Inventory, Payment, Shipping, Notification.
-Choreography khó trace khi có lỗi ở bước 3/4.
+| Status | Nghĩa |
+|--------|------|
+| **Proposed** | Đang đề xuất |
+| **Accepted** | Đã chọn |
+| **Deprecated** | Không còn khuyến nghị, nhưng vẫn tồn tại |
+| **Superseded** | Bị thay thế bởi ADR khác |
 
-## Decision
-Saga Orchestration với Temporal workflow engine.
+Không sửa lịch sử để làm quyết định cũ "đúng hơn". Nếu context đổi, tạo ADR mới supersede ADR cũ.
 
-## Consequences
-+ Visibility đầy đủ: biết order đang ở bước nào
-+ Centralized compensation logic
-- Orchestrator là single point of failure (giảm bằng Temporal's durability)
-- Phụ thuộc vào Temporal SDK
-```
+### 3. Decision framework
 
-### Trade-off Framework
+Quy trình:
 
-```
-1. Options:    Có những lựa chọn nào?
-2. Criteria:   Đánh giá theo tiêu chí gì? (cost, performance, complexity, skill)
-3. Evaluation: Từng option đáp ứng criteria đến đâu?
-4. Decision:   Chọn gì và tại sao?
-5. Risk:       Rủi ro và cách giảm thiểu?
-```
+1. **Context:** vấn đề và constraint là gì?
+2. **Options:** có những lựa chọn nào?
+3. **Criteria:** đánh giá theo tiêu chí gì?
+4. **Evaluation:** từng option được/mất gì?
+5. **Decision:** chọn gì và vì sao?
+6. **Risks:** rủi ro và mitigation?
+7. **Review trigger:** khi nào cần xem lại?
 
-### NFR Checklist (Non-Functional Requirements)
+Ví dụ criteria:
+
+| Tiêu chí | Câu hỏi |
+|----------|---------|
+| Correctness | Có giữ invariant không? |
+| Latency | Có đạt P95/P99 mục tiêu không? |
+| Availability | Khi dependency lỗi thì sao? |
+| Scalability | Tải tăng 10x thì bottleneck ở đâu? |
+| Operability | Team có vận hành được không? |
+| Security | Threat model có được xử lý không? |
+| Cost | Infra và complexity cost ra sao? |
+| Reversibility | Đổi ý sau này có khó không? |
+
+### 4. Ví dụ: Kafka hay queue đơn giản?
+
+| Criteria | Queue đơn giản | Kafka/event log |
+|----------|----------------|-----------------|
+| Background jobs | Tốt | Tốt nhưng có thể dư |
+| Replay lịch sử | Hạn chế | Mạnh |
+| Nhiều consumer độc lập | Tùy hệ | Mạnh |
+| Vận hành | Đơn giản hơn | Phức tạp hơn |
+| Ordering theo key | Tùy queue | Theo partition |
+| Local dev | Dễ hơn | Nặng hơn |
+
+Decision có thể là:
+
+> Hiện tại chỉ cần background jobs và retry, chưa cần replay hay nhiều consumer độc lập. Chọn managed queue. Review lại nếu xuất hiện CDC/event streaming hoặc nhiều consumer cần replay.
+
+Quyết định này tốt hơn "Kafka scale hơn".
+
+### 5. NFR Checklist
+
+Non-functional requirements phải được hỏi sớm.
 
 | NFR | Câu hỏi |
 |-----|---------|
-| **Performance** | Latency P99 cho phép? Peak QPS? |
-| **Scalability** | Users hiện tại? Dự kiến 1 năm? 5 năm? |
-| **Availability** | SLA? Downtime/năm cho phép? |
-| **Durability** | RPO — mất tối đa bao nhiêu data? |
-| **Recovery** | RTO — phục hồi trong bao lâu? |
-| **Security** | GDPR? PCI-DSS? SOC2? |
-| **Cost** | Budget hạ tầng? |
-| **Maintainability** | Team size, skill set? |
+| **Performance** | Latency mục tiêu P95/P99 là gì? |
+| **Scalability** | Peak QPS/storage growth trong 1-2 năm? |
+| **Availability** | Downtime chấp nhận được? |
+| **Durability** | RPO là bao nhiêu? |
+| **Recovery** | RTO là bao nhiêu? |
+| **Consistency** | Operation nào cần strong consistency? |
+| **Security** | Authn/authz, secrets, compliance? |
+| **Privacy** | PII, retention, deletion? |
+| **Operability** | Monitoring, alert, runbook, on-call? |
+| **Cost** | Budget và cost driver? |
+| **Maintainability** | Team skill, complexity, ownership? |
 
-### Common Architecture Anti-patterns
+Nếu NFR không rõ, kiến trúc chỉ là phỏng đoán.
 
-**1. Distributed Monolith:**
-Microservices trên danh nghĩa nhưng thực tế phụ thuộc nhau chặt chẽ:
-- Services deploy cùng lúc vì A cần API của B version cụ thể
-- Database sharing giữa services
-- Sync gRPC calls dây chuyền: A → B → C → D
+### 6. Reversibility
 
-**2. Service per Table:**
-Mỗi bảng DB = 1 service → không có cohesion, JOIN bất khả thi.
+Không phải quyết định nào cũng nặng như nhau.
 
-**3. Wrong Boundaries:**
-Tách service theo technical layer (data-service, logic-service, api-service) thay vì business domain → deployment coupling cao.
+| Loại | Ví dụ | Cách xử lý |
+|------|-------|------------|
+| **Dễ đảo ngược** | đổi library nhỏ, config | quyết nhanh, đo kết quả |
+| **Khó đảo ngược** | database chính, public API, service boundary | ADR, review kỹ, migration plan |
 
-**4. Premature Optimization:**
-Implement microservices, Kafka, distributed tracing cho startup 5 người, 1,000 users.
+Quyết định khó đảo ngược cần nhiều evidence hơn.
+
+### 7. Common anti-patterns
+
+**Distributed Monolith**
+
+Service tách deploy nhưng vẫn phụ thuộc chặt:
+
+- deploy phải cùng lúc,
+- sync call dây chuyền,
+- share database,
+- schema đổi một service làm service khác vỡ.
+
+**Service per Table**
+
+Mỗi bảng thành một service. Kết quả: không có business cohesion, query nghiệp vụ phải gọi nhiều service.
+
+**Technology-first Architecture**
+
+Chọn Kafka/Kubernetes/microservices trước khi hiểu requirement.
+
+**Premature Optimization**
+
+Tối ưu scale 100x khi chưa có user, làm chậm learning.
+
+**No Owner**
+
+Component quan trọng nhưng không team nào sở hữu rõ.
+
+**No Rollback**
+
+Thiết kế deploy/migration mà không có đường quay lại.
+
+### 8. Architecture review questions
+
+- Requirement nào là hard requirement, requirement nào là nice-to-have?
+- Option đơn giản nhất là gì?
+- Quyết định nào khó đảo ngược nhất?
+- Failure mode lớn nhất là gì?
+- Data source of truth ở đâu?
+- Khi stale/duplicate/lost message xảy ra thì sao?
+- Team có vận hành được không?
+- Làm sao đo thành công sau khi deploy?
+- Khi nào cần xem lại quyết định?
+
+### Checklist ADR
+
+- [ ] Context có đủ rõ không?
+- [ ] Alternatives có được ghi lại không?
+- [ ] Criteria có gắn với NFR không?
+- [ ] Consequences có cả positive và negative không?
+- [ ] Risk/mitigation có rõ không?
+- [ ] Owner và review trigger có không?
+- [ ] ADR cũ có bị supersede đúng cách không?
+
+### Kết luận
+
+Kiến trúc tốt không phải chọn công nghệ "xịn". Nó là quyết định phù hợp với context hiện tại, có trade-off rõ và có đường xem lại khi context đổi. ADR giúp team giữ lại reasoning, không chỉ giữ lại kết quả.
 
 ---
 
-[← 27. Capacity Planning](./27-capacity-planning.md) | [Trang chủ →](../README.md)
+[← 27. Capacity Planning](./27-capacity-planning.md) | [29. Rate Limiting →](../part5-interviews/29-rate-limiting.md)

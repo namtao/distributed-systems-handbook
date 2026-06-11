@@ -2,170 +2,245 @@
 
 ## 2. Dữ liệu được mô hình hóa như thế nào?
 
-> **TL;DR:** Mục này giải thích ba mô hình dữ liệu chính — Relational (SQL), Document (NoSQL), và Graph — mỗi loại phù hợp với một bài toán khác nhau. Relational model mạnh về JOIN và ACID, Document model tối ưu cho dữ liệu dạng cây ít quan hệ chéo, còn Graph model lý tưởng khi dữ liệu chủ yếu là mối quan hệ. Chọn sai data model ngay từ đầu sẽ gây đau đầu khi scale, vì vậy cần hiểu trade-off của từng loại trước khi quyết định.
+> **TL;DR:** Data model là cách bạn tổ chức dữ liệu để phục vụ các query quan trọng nhất. Relational model hợp khi dữ liệu có quan hệ rõ, cần constraint và transaction mạnh. Document model hợp khi dữ liệu thường được đọc/ghi theo từng cụm tự chứa. Graph model hợp khi câu hỏi chính là đi qua nhiều mối quan hệ. Đừng chọn database theo tên công nghệ; hãy chọn theo cách ứng dụng thực sự đọc, ghi và thay đổi dữ liệu.
 
-Data model quyết định bạn biểu diễn dữ liệu thế nào, query dữ liệu ra sao, và khi dữ liệu lớn lên thì điểm đau sẽ nằm ở đâu. Không có model nào "tốt nhất" cho mọi bài toán: mỗi model tối ưu cho một kiểu truy cập khác nhau.
+Data model trả lời 3 câu hỏi:
 
-### Relational Model (SQL)
+1. **Dữ liệu được lưu theo hình dạng nào?** Bảng, document JSON, node/edge, key-value...
+2. **Query chính là gì?** Đọc một object, join nhiều bảng, tìm đường đi qua quan hệ, aggregate...
+3. **Đổi schema và scale sẽ đau ở đâu?** Migration, JOIN, denormalization, shard key, consistency...
 
-**Ý tưởng:** Dữ liệu = bảng + hàng + cột. Bảng kết nối nhau qua foreign keys.
+Một model không tự nhiên "tốt hơn" model khác. Nó chỉ tốt hơn cho một kiểu truy cập cụ thể.
 
-**Ví dụ — CV/LinkedIn:**
-```sql
-users:  id, name, email
-jobs:   id, user_id, company, title   ← user_id là foreign key
-skills: id, user_id, skill_name
+### So sánh nhanh
+
+| Model | Cách nghĩ | Mạnh nhất khi | Yếu nhất khi |
+|------|-----------|---------------|--------------|
+| **Relational / SQL** | Dữ liệu là bảng; quan hệ nối bằng foreign key | Cần JOIN, constraint, transaction, query linh hoạt | Scale ngang với nhiều JOIN/transaction xuyên shard |
+| **Document / NoSQL** | Dữ liệu là document tự chứa, thường giống JSON | Đọc/ghi cả cụm dữ liệu cùng lúc; schema hay thay đổi | Nhiều quan hệ chéo, nhiều-nhiều, cần constraint nghiêm |
+| **Graph** | Dữ liệu là node và edge | Query đi qua nhiều tầng quan hệ: bạn của bạn, recommendation, shortest path | Query dạng báo cáo bảng, aggregate lớn, transaction nghiệp vụ phổ thông |
+
+Ví dụ xuyên suốt: ta cần lưu dữ liệu kiểu LinkedIn/CV:
+
+```
+User có:
+  - thông tin cá nhân
+  - nhiều công việc
+  - nhiều kỹ năng
+  - quan hệ với công ty, trường học, người khác
 ```
 
-Đọc đầy đủ: dùng JOIN
+Cùng một dữ liệu này có thể model theo nhiều cách. Khác biệt nằm ở query nào quan trọng nhất.
+
+### 1. Relational Model (SQL)
+
+**Ý tưởng:** chia dữ liệu thành các bảng. Mỗi bảng lưu một loại entity. Quan hệ giữa entity được biểu diễn bằng foreign key.
+
 ```sql
-SELECT u.name, j.company, s.skill
+users:     id, name, email
+jobs:      id, user_id, company_id, title, start_date, end_date
+companies: id, name, industry
+skills:    id, name
+user_skills: user_id, skill_id
+```
+
+Muốn đọc một profile đầy đủ, ta JOIN các bảng:
+
+```sql
+SELECT u.name, c.name AS company, j.title, s.name AS skill
 FROM users u
-JOIN jobs   j ON j.user_id = u.id
-JOIN skills s ON s.user_id = u.id
+LEFT JOIN jobs j ON j.user_id = u.id
+LEFT JOIN companies c ON c.id = j.company_id
+LEFT JOIN user_skills us ON us.user_id = u.id
+LEFT JOIN skills s ON s.id = us.skill_id
 WHERE u.id = 1;
 ```
 
-**Ưu điểm:** JOIN mạnh, ACID transactions, schema chặt, mature ecosystem.
-**Nhược điểm:** Object-relational mismatch; scale ngang phức tạp hơn khi dữ liệu có nhiều JOIN/transaction xuyên shard.
+**SQL hợp khi:**
 
-**Object-Relational Mismatch:** Code thường dùng objects/arrays, còn database quan hệ lưu thành bảng phẳng. ORM giúp convert qua lại, nhưng cũng thêm complexity: lazy loading, N+1 query, mapping khó hiểu, migration schema.
+- Dữ liệu có nhiều quan hệ rõ ràng: user, order, payment, invoice, inventory.
+- Cần rule chặt: email unique, payment phải thuộc về order, số tiền không được âm.
+- Cần transaction: tạo order, trừ tồn kho, ghi payment phải cùng thành công hoặc cùng rollback.
+- Cần query linh hoạt: hôm nay hỏi theo user, mai hỏi theo product, tuần sau aggregate theo region.
 
-**Khi SQL hợp:** dữ liệu có quan hệ rõ, cần constraint, cần transaction mạnh, cần query linh hoạt. Ví dụ: đơn hàng, thanh toán, kế toán, inventory.
+**Đánh đổi:**
 
-### Document Model (NoSQL — MongoDB)
+- Dữ liệu trong code thường là object lồng nhau, nhưng SQL lưu thành bảng phẳng. Đây là **object-relational mismatch**.
+- ORM giúp map object sang bảng, nhưng có thể sinh vấn đề như lazy loading, N+1 query, migration phức tạp.
+- Khi scale ngang, JOIN hoặc transaction xuyên nhiều shard thường khó hơn so với query theo một key cố định.
 
-**Ý tưởng:** Lưu dữ liệu dưới dạng documents tự chứa (JSON/BSON).
+Nói ngắn gọn: **SQL đổi sự linh hoạt và tính đúng đắn lấy chi phí JOIN, migration và scale-out phức tạp hơn.**
+
+### 2. Document Model (MongoDB-style)
+
+**Ý tưởng:** lưu dữ liệu theo document tự chứa. Những gì thường đọc cùng nhau được đặt gần nhau.
 
 ```json
 {
   "_id": 1,
   "name": "Nguyen Nam",
+  "email": "nam@example.com",
   "jobs": [
     {"company": "Google", "title": "Engineer"},
-    {"company": "Facebook", "title": "Sr Engineer"}
+    {"company": "Meta", "title": "Senior Engineer"}
   ],
   "skills": ["Python", "Go"]
 }
 ```
 
-**Ưu điểm:**
-- **Locality:** Tất cả thông tin thường đọc cùng nhau nằm trong 1 document → read 1 lần thay vì JOIN nhiều bảng
-- **Schema flexible:** Thêm field mới dễ hơn, không nhất thiết phải migrate toàn bộ ngay
-- **Dễ partition hơn trong một số workload:** Nếu query chủ yếu theo document id hoặc tenant id, có thể phân tán theo key khá tự nhiên
+Với model này, query `get_user_profile(user_id)` rất tự nhiên: đọc một document là có gần đủ dữ liệu.
 
-**Nhược điểm:** JOIN yếu hoặc phải làm ở application layer, constraint yếu hơn SQL, dễ sinh dữ liệu không đồng nhất nếu app không kiểm soát schema.
+**Document hợp khi:**
 
-> ⚠️ **Khi nào KHÔNG dùng Document Model:**
-> - Khi cần nhiều-nhiều relationships thường xuyên
-> - Khi cần ACID transactions cross-documents thường xuyên
-> - Khi schema cần được enforce nghiêm ngặt
+- Dữ liệu có dạng **cây**: một root object chứa nhiều object con.
+- App thường đọc/ghi cả cụm dữ liệu cùng lúc, ví dụ user profile, product catalog, blog post + comments nhỏ.
+- Schema thay đổi thường xuyên, không muốn migration đồng loạt ngay từ đầu.
+- Query chủ yếu theo document id, tenant id, hoặc một key phân vùng rõ ràng.
 
-**Câu hỏi quan trọng:** dữ liệu này thường được đọc theo "một cây" hay theo "nhiều quan hệ chéo"?
+**Đánh đổi:**
 
-```
-Hợp với document:
-User profile → addresses → preferences
-Đọc profile thường cần cả cụm này cùng lúc
+- JOIN yếu hơn SQL, hoặc phải làm ở application layer.
+- Nếu cùng một dữ liệu bị copy vào nhiều document, update dễ lệch nhau.
+- Constraint thường yếu hơn; app phải tự giữ dữ liệu sạch.
+- Quan hệ nhiều-nhiều sẽ làm document model khó chịu.
 
-Không hợp bằng:
-User ↔ groups ↔ permissions ↔ projects
-Query thường đi qua nhiều quan hệ nhiều-nhiều
+Ví dụ vấn đề nhiều-nhiều:
+
+```json
+{"name": "Nam", "skills": ["Python", "python", "Python 3"]}
 ```
 
-### Schema-on-write vs Schema-on-read (Chi tiết)
+Lưu skill dạng text tự do thì search không chính xác. Muốn tìm "user biết cả Python và Go", hoặc muốn gom tất cả biến thể của Python, ta lại cần chuẩn hóa:
 
-**Schema-on-write (SQL):** Database enforce schema khi ghi — nếu sai format thì từ chối.
+```json
+// skills collection
+{"_id": 1, "name": "Python", "category": "Programming"}
 
-Đổi schema = migrate database:
+// users collection
+{"_id": 1, "name": "Nam", "skill_ids": [1, 3]}
+```
+
+Lúc này document model bắt đầu giống relational model: có id, có reference, có join-like logic.
+
+Nói ngắn gọn: **Document model đổi JOIN và constraint lấy locality, schema linh hoạt và query đơn giản theo một cụm dữ liệu.**
+
+### 3. Graph Model (Neo4j-style)
+
+**Ý tưởng:** dữ liệu là node và edge. Entity là node; mối quan hệ là edge.
+
+```
+(Nam)-[:WORKED_AT]->(Google)
+(Nam)-[:KNOWS]->(Linh)
+(Linh)-[:WORKED_AT]->(OpenAI)
+(Google)-[:IN_INDUSTRY]->(Search)
+```
+
+Query graph mạnh khi câu hỏi chính là đi qua quan hệ:
+
+```cypher
+MATCH (me:User {name: 'Nam'})-[:KNOWS*2]->(person)
+RETURN DISTINCT person.name
+```
+
+Ví dụ trên tìm người cách Nam 2 tầng quan hệ. Với SQL, vẫn làm được, nhưng query nhiều self-join hoặc recursive query sẽ khó đọc và khó tối ưu hơn.
+
+**Graph hợp khi:**
+
+- Mạng xã hội: bạn của bạn, mutual connection.
+- Recommendation: người giống bạn cũng mua gì, ứng viên nào gần network này.
+- Fraud detection: tài khoản, thiết bị, thẻ, địa chỉ có liên hệ bất thường.
+- Bản đồ, dependency graph, permission graph.
+
+**Đánh đổi:**
+
+- Không phải lựa chọn mặc định cho CRUD nghiệp vụ phổ thông.
+- Reporting dạng bảng lớn, aggregate theo nhiều chiều thường hợp SQL/OLAP hơn.
+- Vận hành và tooling có thể kém phổ biến hơn relational database.
+
+Nói ngắn gọn: **Graph model đổi sự phổ thông của bảng/document lấy khả năng traverse quan hệ rất tự nhiên.**
+
+### Schema-on-write vs Schema-on-read
+
+Đây là một trục so sánh khác, thường đi kèm SQL vs Document.
+
+**Schema-on-write:** database kiểm tra schema khi ghi.
+
 ```sql
--- ALTER TABLE trên 10 triệu rows:
 ALTER TABLE users ADD COLUMN phone VARCHAR(20);
--- → Có thể mất hàng giờ, lock bảng → downtime!
--- Production scale: phải dùng pt-online-schema-change (Percona) hoặc gh-ost (GitHub)
--- hoặc: thêm nullable column trước → backfill dần → add NOT NULL constraint sau
 ```
 
-**Schema-on-read (MongoDB):** Không enforce → xử lý trong application:
+Nếu dữ liệu sai kiểu, thiếu constraint, hoặc vi phạm foreign key, database từ chối. Ưu điểm là dữ liệu sạch hơn. Nhược điểm là đổi schema cần migration cẩn thận, nhất là bảng lớn.
+
+**Schema-on-read:** database cho lưu linh hoạt hơn; application xử lý khác biệt khi đọc.
+
 ```python
-# Code cũ: user có field "name"
-# Code mới: user có "first_name" + "last_name"
-
 def get_display_name(user):
-    if "name" in user:              # Handle format cũ
+    if "name" in user:
         return user["name"]
-    elif "first_name" in user:      # Handle format mới
+    if "first_name" in user and "last_name" in user:
         return f"{user['first_name']} {user['last_name']}"
-    else:
-        return "Unknown"
+    return "Unknown"
 ```
-→ Không cần downtime để migrate, nhưng code application phức tạp hơn — phải handle nhiều versions.
+
+Ưu điểm là deploy schema mới dễ hơn. Nhược điểm là code phải chịu nhiều version dữ liệu cùng lúc.
 
 ### Declarative vs Imperative Queries
 
-**Imperative (code từng bước):**
-```javascript
-// Lọc sharks — tự viết vòng lặp
-const sharks = [];
-for (const animal of animals) {
-    if (animal.family === "Sharks") {
-        sharks.push(animal);
-    }
-}
-```
+SQL là ví dụ điển hình của query declarative: bạn nói **muốn kết quả gì**, không chỉ từng bước làm thế nào.
 
-**Declarative (SQL — nói "muốn gì", không nói "làm thế nào"):**
 ```sql
 SELECT * FROM animals WHERE family = 'Sharks';
 ```
 
-**Tại sao declarative mạnh hơn:**
-- DB query optimizer tự tìm execution plan tối ưu (index nào dùng, join order thế nào)
-- Nếu DB thêm index mới → query tự động nhanh hơn, không cần sửa code
-- Nếu DB parallel execution → query tự tận dụng
-- Code ngắn, ít bug, dễ đọc
+Database optimizer tự chọn index, join order, execution plan, parallelism. Đây là lý do SQL sống rất lâu: nó tách ý định của người dùng khỏi cách thực thi bên dưới.
 
-### Khi Document Model gặp giới hạn
+Code imperative thì ngược lại:
 
-Document model tốt khi dữ liệu là **"cây" (tree)** — 1 document chứa đủ thông tin.
-
-Nhưng khi xuất hiện **quan hệ nhiều-nhiều (many-to-many):**
-```json
-// Lưu skill dưới dạng free text:
-{"name": "Nam", "skills": ["Python", "python", "Python 3"]}
-// → "Python" vs "python" vs "Python 3" → search không chính xác
-// → Muốn tìm users biết cả Python VÀ Go → join-like query khó
-
-// Giải pháp: normalize (giống SQL)
-// Skills collection: {_id: 1, name: "Python", category: "Programming"}
-// User: {name: "Nam", skill_ids: [1, 3]}
-// → Document model giờ trông giống relational model
-```
-→ Document DB không làm biến mất nhu cầu JOIN. Nó chỉ chuyển JOIN sang application layer, denormalize dữ liệu, hoặc giới hạn kiểu query bạn có thể chạy hiệu quả.
-
-### Graph Model (Neo4j)
-
-Khi dữ liệu chủ yếu là **mối quan hệ**: mạng xã hội, recommendation, bản đồ.
-
-```cypher
--- Tìm bạn bè của bạn bè (dễ với Cypher, khó với SQL)
-MATCH (me)-[:KNOWS*2]->(friends_of_friends)
-WHERE me.name = 'Nam'
-RETURN DISTINCT friends_of_friends.name
+```javascript
+const sharks = [];
+for (const animal of animals) {
+  if (animal.family === "Sharks") {
+    sharks.push(animal);
+  }
+}
 ```
 
-### Khi nào chọn gì?
+Imperative dễ hiểu ở quy mô nhỏ, nhưng database khó tự tối ưu nếu toàn bộ logic nằm trong application code.
 
-| Tình huống | Chọn |
-|-----------|------|
-| Dữ liệu có quan hệ phức tạp, cần analytics linh hoạt | SQL |
-| Data "cây" ít nested, schema thay đổi thường | Document (MongoDB) |
-| Mạng xã hội, recommendation, shortest path | Graph (Neo4j) |
-| Full-text search | Elasticsearch |
-| Key-value access rất lớn, query theo key rõ ràng | DynamoDB, Redis |
+### Checklist chọn model
 
-**Rule of thumb:** chọn data model theo query quan trọng nhất, không chọn theo tên công nghệ. Nếu 90% request là `get_user_profile(user_id)`, document/key-value có thể hợp. Nếu 90% request là "lọc, JOIN, aggregate theo nhiều chiều", relational hoặc analytical database thường hợp hơn.
+Đừng bắt đầu bằng câu "dùng MongoDB hay PostgreSQL?". Hãy bắt đầu bằng các query thật:
+
+| Câu hỏi | Nếu câu trả lời là có |
+|---------|------------------------|
+| Dữ liệu có nhiều quan hệ và cần constraint mạnh không? | Nghiêng về SQL |
+| Có nhiều transaction cần đúng tuyệt đối không? | Nghiêng về SQL |
+| Query chính có phải đọc một cụm dữ liệu theo id không? | Nghiêng về Document hoặc Key-value |
+| Dữ liệu có dạng cây, ít quan hệ chéo không? | Nghiêng về Document |
+| Query chính là đi qua nhiều tầng quan hệ không? | Nghiêng về Graph |
+| Cần search text, ranking, typo tolerance không? | Dùng search engine như Elasticsearch/OpenSearch |
+| Cần analytics scan nhiều dữ liệu lịch sử không? | Nghĩ tới OLAP/columnar database |
+
+### Sai lầm thường gặp
+
+**1. Chọn theo trend thay vì query.**
+"NoSQL scale tốt hơn" là câu quá chung. Một relational database được index tốt có thể phục vụ workload lớn hơn nhiều so với document database model sai.
+
+**2. Denormalize quá sớm.**
+Copy dữ liệu để đọc nhanh hơn là hợp lý, nhưng phải biết update ở đâu, đồng bộ thế nào, và chấp nhận stale data bao lâu.
+
+**3. Nghĩ document database không cần schema.**
+Schema vẫn tồn tại, chỉ là nó nằm trong application code, validation, convention, hoặc dữ liệu production. Không quản lý schema thì dữ liệu sẽ bẩn.
+
+**4. Dùng graph cho mọi quan hệ.**
+SQL cũng xử lý quan hệ rất tốt. Graph chỉ thật sự sáng khi query cần traverse nhiều bước và cấu trúc quan hệ là trung tâm của bài toán.
+
+### Kết luận
+
+Rule of thumb: **chọn data model theo access pattern quan trọng nhất.**
+
+Nếu 90% request là `get_user_profile(user_id)`, document hoặc key-value có thể rất hợp. Nếu 90% request là lọc, JOIN, aggregate theo nhiều chiều, relational database thường hợp hơn. Nếu câu hỏi quan trọng là "A liên quan tới B qua những đường nào?", graph đáng cân nhắc.
 
 ---
 
-[← Ba mục tiêu của mọi hệ thống](./01-system-goals.md) | [Tiếp theo: Database lưu dữ liệu thế nào bên trong? →](./03-storage-engines.md)
+[← 1. Ba mục tiêu của mọi hệ thống](./01-system-goals.md) | [3. Storage Engines →](./03-storage-engines.md)

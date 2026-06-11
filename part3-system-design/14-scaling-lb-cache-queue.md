@@ -2,139 +2,239 @@
 
 ---
 
-## 14. Mở rộng hệ thống: LB, Cache, Queue
+## 14. Mở rộng hệ thống: Load Balancer, Cache, Queue
 
-> **TL;DR:** Ba trụ cột mở rộng hệ thống là Load Balancer (phân phối traffic), Cache (giảm tải DB bằng bộ nhớ nhanh) và Message Queue (tách coupling và điều hòa tải spike). Cache Stampede là vấn đề nguy hiểm khi nhiều requests cùng miss cache — cần dùng mutex, probabilistic early expiration hoặc stale-while-revalidate để xử lý. Backpressure từ queue là tín hiệu cần scale consumer hoặc throttle producer.
+> **TL;DR:** Load balancer giúp phân phối traffic và loại node lỗi khỏi đường request. Cache giảm latency và tải cho backend nhưng tạo vấn đề stale data, invalidation và stampede. Queue tách xử lý async, hấp thụ spike và tạo backpressure rõ ràng, nhưng làm hệ thống eventual hơn và cần retry/DLQ/idempotency. Ba công cụ này giúp scale, nhưng chỉ hiệu quả khi dùng đúng bottleneck.
 
-### Load Balancer
+Đừng thêm load balancer, cache hoặc queue chỉ vì diagram nhìn "xịn". Hãy hỏi:
 
-Phân phối requests đến nhiều servers, tránh overload.
+- Bottleneck hiện tại là CPU app, DB, network hay external API?
+- Request có cần trả lời đồng bộ không?
+- Dữ liệu có được phép stale không?
+- Nếu xử lý lặp lại, có idempotent không?
 
-**Thuật toán:**
+### 1. Load Balancer
 
-| Thuật toán | Mô tả | Dùng khi |
-|-----------|--------|---------|
-| Round Robin | Lần lượt từng server | Servers có năng lực đều |
-| Least Connections | Ưu tiên server ít connection nhất | Request time không đều |
-| IP Hash | Hash IP → server cố định | Cần session stickiness |
-| Weighted RR | Server mạnh hơn nhận nhiều request | Servers có năng lực khác nhau |
+Load balancer nhận traffic và chuyển tới backend healthy.
 
-**L4 vs L7:**
-
-| | L4 (Transport) | L7 (Application) |
-|-|---------------|-----------------|
-| Hiểu được | IP, Port | URL, Headers, Cookie, Body |
-| Tốc độ | ✅ Nhanh | Chậm hơn |
-| Routing | Đơn giản | Content-based |
-| Dùng khi | TCP chung, game server | Web app, API, sticky session |
-
-### Caching
-
-**Các tầng cache:**
 ```
-Browser cache → CDN cache → Reverse proxy (Nginx) → App cache (Redis) → DB buffer pool
+Client -> Load Balancer -> App 1
+                      \-> App 2
+                      \-> App 3
 ```
 
-**Chiến lược:**
+Vai trò:
 
-| Chiến lược | Cách hoạt động | Phù hợp |
-|-----------|---------------|---------|
-| **Cache-Aside** (Lazy) | Miss → query DB → store cache | Phổ biến nhất, đọc nhiều |
-| **Write-Through** | Ghi DB và cache trong cùng write path | Muốn cache được cập nhật ngay sau write |
-| **Write-Back** | Ghi cache trước, DB theo batch | Ghi rất nhiều, chấp nhận risk |
-| **Refresh-Ahead** | Tự làm mới trước khi expire | Predictable traffic |
+- Phân phối request.
+- Health check backend.
+- TLS termination nếu cần.
+- Routing theo host/path/header ở L7.
+- Giảm blast radius khi một node lỗi.
 
-> **Cache stale** là vấn đề khó nhất: *"Hai việc khó nhất trong lập trình: đặt tên biến và cache invalidation."*
+### L4 vs L7
 
-**Khi nào KHÔNG nên dùng Cache:**
+| | L4 | L7 |
+|-|----|----|
+| Dựa trên | IP, port, TCP/UDP | HTTP host/path/header/cookie |
+| Hiểu request body/app semantics | Không | Có thể |
+| Tốc độ/overhead | Thường nhẹ hơn | Nhiều logic hơn |
+| Dùng khi | TCP generic, performance cao | Web/API routing, canary, auth, header routing |
+
+### Thuật toán phân phối
+
+| Thuật toán | Hợp khi | Lưu ý |
+|------------|---------|------|
+| **Round robin** | Backend tương đối giống nhau | Không xét request dài/ngắn |
+| **Weighted round robin** | Backend khác capacity | Cần weight đúng |
+| **Least connections** | Request duration lệch nhiều | Connection không luôn phản ánh CPU |
+| **Consistent hash/IP hash** | Cần stickiness | Có thể tạo lệch tải |
+| **Latency/health-aware** | Backend performance thay đổi | Cần metric đáng tin |
+
+Session stickiness là giải pháp tạm nếu app còn stateful. Về lâu dài, app server stateless thường dễ scale và failover hơn.
+
+### Health check
+
+Phân biệt:
+
+- **Liveness:** process còn sống không?
+- **Readiness:** process đã sẵn sàng nhận traffic chưa?
+
+Một app có thể sống nhưng không ready vì chưa connect DB, đang warm cache hoặc đang migrate. Health check quá nông có thể route traffic vào instance chưa sẵn sàng.
+
+### 2. Cache
+
+Cache lưu dữ liệu đọc nhiều ở nơi nhanh hơn hoặc gần user hơn.
+
 ```
-❌ Data thay đổi liên tục và yêu cầu chính xác tuyệt đối (real-time inventory trước thanh toán)
-   → Cache TTL bất kỳ đều có thể tạo stale data không chấp nhận được
-
-❌ Data mang tính cá nhân + thay đổi thường xuyên (session state)
-   → Dùng Redis trực tiếp làm data store, không phải cache layer
-
-❌ Tính toán không tốn kém (simple lookup trên bảng nhỏ < 10K rows)
-   → DB index đủ nhanh, thêm cache chỉ tăng complexity
-
-❌ Strong consistency bắt buộc (số dư tài khoản ngân hàng, inventory check trước thanh toán)
-   → Read directly từ DB với appropriate isolation level
-
-❌ Data access pattern ngẫu nhiên, không có "hot data"
-   → Cache hit rate thấp → overhead cache > lợi ích
-```
-
-**Cache eviction policies:**
-- **LRU (Least Recently Used):** Xóa item ít dùng nhất gần đây — phổ biến nhất
-- **LFU (Least Frequently Used):** Xóa item dùng ít lần nhất
-- **TTL:** Tự động expire sau N giây
-
-### Message Queue
-
-**Khi nào dùng:**
-- Tác vụ nặng không cần response ngay (xử lý video, gửi email hàng loạt)
-- Điều hòa tải khi có spike (flash sale)
-- Giao tiếp giữa microservices không cần phản hồi tức thì
-
-| Hệ thống | Đặc điểm | Dùng cho |
-|---------|---------|---------|
-| **RabbitMQ** | Reliability cao, routing linh hoạt | Task queue, background jobs |
-| **Apache Kafka** | Throughput cao, lưu lịch sử, replay | Event streaming, CDC, analytics |
-| **AWS SQS** | Managed, dễ dùng | Cloud-native, serverless |
-
-**Backpressure:** Consumer chậm hơn producer → queue đầy → hệ thống nghẹt. Giải pháp: giới hạn producer hoặc tăng consumers.
-
-### Cache Stampede (Thundering Herd)
-
-**Vấn đề:**
-```
-Cache expire lúc 12:00:00
-→ 10,000 requests đến cùng lúc
-→ Tất cả cache miss → đổ vào DB cùng lúc → DB sập
-
-Cache stampede = cache miss đồng thời của nhiều requests
+Browser cache
+  -> CDN
+  -> reverse proxy
+  -> app/local cache
+  -> Redis/Memcached
+  -> database buffer cache
 ```
 
-**Giải pháp:**
+Cache giúp:
 
-*Mutex/Lock:*
+- Giảm latency.
+- Giảm tải database/downstream.
+- Hấp thụ traffic spike với dữ liệu hot.
+
+Nhưng cache cũng tạo:
+
+- Stale data.
+- Invalidation complexity.
+- Stampede khi nhiều request miss cùng lúc.
+- Consistency bug nếu dùng sai flow.
+
+### Cache patterns
+
+| Pattern | Cách làm | Hợp khi |
+|---------|----------|---------|
+| **Cache-aside** | App đọc cache; miss thì đọc DB rồi set cache | Phổ biến, read-heavy |
+| **Read-through** | Cache layer tự load từ DB | Muốn app đơn giản hơn |
+| **Write-through** | Ghi cache và storage trong write path | Muốn cache mới ngay sau write |
+| **Write-back/behind** | Ghi cache trước, flush storage sau | Write-heavy, chấp nhận rủi ro mất dữ liệu nếu cache lỗi |
+| **Refresh-ahead** | Refresh key nóng trước khi expire | Traffic dự đoán được |
+
+Cache-aside thường là mặc định dễ bắt đầu nhất.
+
+### Khi không nên cache
+
+- Dữ liệu yêu cầu chính xác tuyệt đối ngay tại thời điểm đọc, ví dụ số dư hoặc inventory trước khi charge.
+- Hit rate thấp vì access pattern quá ngẫu nhiên.
+- Query DB đã đủ nhanh và không phải bottleneck.
+- Invalidation phức tạp hơn lợi ích.
+- Dữ liệu nhạy cảm nếu cache layer chưa có access control/TTL/encryption phù hợp.
+
+### Cache invalidation
+
+Cách phổ biến:
+
+- TTL ngắn.
+- Xóa key khi write.
+- Versioned key, ví dụ `profile:{user_id}:v2`.
+- Event-based invalidation qua queue/CDC.
+- Stale-while-revalidate nếu stale ngắn chấp nhận được.
+
+Không có cách nào miễn phí. TTL đơn giản nhưng stale; invalidation theo event nhanh hơn nhưng có thể mất event hoặc xử lý trễ.
+
+### Cache stampede
+
+Stampede xảy ra khi một key hot expire và nhiều request cùng miss.
+
+```
+Key hot expire
+10,000 request cùng miss
+10,000 request cùng query DB
+DB quá tải
+```
+
+Cách giảm:
+
+| Cách | Ý tưởng |
+------|---------|
+| **Mutex/singleflight** | Chỉ một request rebuild cache, request khác chờ/dùng stale |
+| **TTL jitter** | Thêm random vào TTL để key không expire cùng lúc |
+| **Stale-while-revalidate** | Trả dữ liệu cũ, refresh nền |
+| **Early refresh** | Refresh key nóng trước khi hết hạn |
+| **Cache warming** | Nạp key hot trước deploy/sự kiện lớn |
+
+Ví dụ singleflight đơn giản:
+
 ```python
-def get_data(key):
-    value = cache.get(key)
-    if value:
+def get_product(product_id):
+    key = f"product:{product_id}"
+    cached = cache.get(key)
+    if cached is not None:
+        return cached
+
+    with singleflight_lock(key):
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
+
+        value = db.get_product(product_id)
+        cache.set(key, value, ttl=300 + random_jitter())
         return value
-
-    # Acquire lock
-    if cache.set(f"lock:{key}", "1", nx=True, ex=5):
-        try:
-            value = db.query(key)
-            cache.set(key, value, ex=3600)
-        finally:
-            cache.delete(f"lock:{key}")
-        return value
-    else:
-        # Lock bị giữ → chờ và retry
-        time.sleep(0.1)
-        return get_data(key)
 ```
 
-*Probabilistic Early Expiration (tốt hơn):*
-```python
-# Bắt đầu refresh sớm TRƯỚC khi expire
-# Không cần lock, không cần retry
-# Random variation → tránh tất cả refresh cùng lúc
-remaining_ttl = cache.ttl(key)
-should_refresh = remaining_ttl < 60 and random() < (1.0 / remaining_ttl)
+Production cần lock timeout, fallback stale và bảo vệ khi DB lỗi.
+
+### 3. Message Queue
+
+Queue tách producer và consumer.
+
+```
+API -> Queue -> Worker
 ```
 
-*Stale-While-Revalidate:*
+Hợp khi:
+
+- Tác vụ không cần trả kết quả ngay: email, video processing, report.
+- Cần hấp thụ spike.
+- Cần retry khi downstream lỗi.
+- Cần fan-out event cho nhiều consumer.
+
+Không hợp khi:
+
+- User cần kết quả ngay trong request.
+- Operation phải commit đồng bộ cùng transaction mà không có outbox.
+- Consumer không idempotent.
+
+### Queue vs Log
+
+| | Queue/task broker | Log/event stream |
+|-|-------------------|------------------|
+| Ví dụ | RabbitMQ, SQS | Kafka, Pulsar |
+| Mô hình | Message thường được consume/ack rồi biến mất khỏi queue active | Event lưu theo retention, consumer track offset |
+| Hợp khi | Background jobs, command/task | Event streaming, replay, CDC |
+| Ordering | Tùy queue/group | Thường theo partition |
+
+Ranh giới không tuyệt đối, nhưng mental model khác nhau: task queue để "làm việc này", event log để "sự kiện này đã xảy ra".
+
+### Retry, DLQ và backpressure
+
+Queue cần policy rõ:
+
+- Retry bao nhiêu lần?
+- Backoff thế nào?
+- Message lỗi liên tục đưa vào DLQ không?
+- Consumer có idempotent không?
+- Có timeout xử lý message không?
+- Có metric consumer lag không?
+
+Backpressure là tín hiệu consumer không theo kịp producer.
+
 ```
-Cache expire → trả dữ liệu cũ ngay + background refresh
-→ Không stampede, user thấy dữ liệu (có thể cũ vài giây)
-→ HTTP header: Cache-Control: max-age=300, stale-while-revalidate=60
+Producer: 10,000 msg/s
+Consumer: 2,000 msg/s
+Lag tăng liên tục
 ```
 
-**Cache Warming:** Trước khi deploy version mới hoặc sau restart → pre-populate cache với dữ liệu hot nhất → tránh cold start.
+Cách xử lý:
+
+- Scale consumer nếu partition/concurrency cho phép.
+- Throttle producer.
+- Batch processing.
+- Tối ưu bottleneck downstream.
+- Tách topic/queue theo priority.
+
+### Checklist
+
+- [ ] Load balancer health check có đúng readiness không?
+- [ ] App server có stateless không?
+- [ ] Cache hit rate có đủ cao không?
+- [ ] Dữ liệu cache stale bao lâu thì chấp nhận được?
+- [ ] Có chống cache stampede không?
+- [ ] Queue consumer có idempotent không?
+- [ ] Retry có backoff và DLQ không?
+- [ ] Consumer lag có alert không?
+- [ ] Queue có làm user flow trở thành eventual không, và UX đã xử lý chưa?
+
+### Kết luận
+
+Load balancer giải quyết phân phối traffic và failover ở tầng request. Cache giải quyết read latency/tải nhưng đổi bằng consistency complexity. Queue giải quyết async/backpressure nhưng đổi bằng eventual consistency và retry complexity. Dùng đúng bottleneck, không dùng theo thói quen.
 
 ---
 
