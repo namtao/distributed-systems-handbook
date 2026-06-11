@@ -8,8 +8,6 @@
 
 Tài liệu này trả lời câu hỏi mà nhiều engineer gặp phải: *"Tôi biết code, nhưng tại sao hệ thống lại hoạt động thế này — và tôi nên thiết kế nó thế nào?"*
 
-Tên repo giữ là **distributed-systems-handbook** vì distributed systems là trục kiến thức chính. Scope thực tế rộng hơn một chút: tài liệu đi từ database internals/distributed systems sang system design, architecture decisions và interview preparation.
-
 **Phạm vi bao phủ:**
 - **Database internals** — Storage engine, index, transaction, isolation: hiểu để chọn đúng và debug được khi hệ thống chậm
 - **Distributed systems** — Replication, sharding, consensus, consistency: hiểu để thiết kế hệ thống không mất data và không downtime
@@ -24,8 +22,6 @@ Tên repo giữ là **distributed-systems-handbook** vì distributed systems là
 | Senior | Chọn đúng database, thiết kế hệ thống chịu tải, debug distributed issues |
 | Lead | Quyết định monolith vs microservices, thiết kế service boundaries |
 | Architect | ADR, NFR, data architecture, multi-region, technical strategy |
-
-> **Lưu ý về phạm vi:** Tài liệu không phải hướng dẫn vận hành production hay tutorial cài đặt — đây là nền tảng lý thuyết + mental models + interview preparation. Mỗi concept đi kèm code minh họa nhưng không thay thế documentation chính thức của từng công nghệ.
 
 ---
 
@@ -186,6 +182,3 @@ Tách failure domains?                            → Bulkhead
 4. **Derived data có thể rebuild** — Cache, index, analytics đều là derived từ source of truth
 5. **End-to-end argument** — Verify correctness end-to-end, không tin tưởng blindly vào infra layer
 
----
-
-*Tài liệu này được tổ chức thành các file theo từng chủ đề để dễ navigation và tìm kiếm. Mỗi section có TL;DR ở đầu và cross-references đến các phần liên quan.*
