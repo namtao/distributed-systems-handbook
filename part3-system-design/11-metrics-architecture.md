@@ -4,83 +4,186 @@
 
 ## 11. Chỉ số nền tảng & Kiến trúc tổng quan
 
-> **TL;DR:** Mọi hệ thống phân tán đều được đánh giá qua 5 chỉ số cốt lõi: Latency, Throughput, Availability, Reliability và Scalability. Kiến trúc điển hình gồm nhiều tầng — CDN, Load Balancer, App Servers stateless, Cache, Database với replicas và Message Queue. Hiểu rõ từng thành phần và vai trò của nó là nền tảng để thiết kế hệ thống lớn. Latency và Throughput không đồng nghĩa với nhau — server nhanh chưa chắc phục vụ được nhiều người dùng đồng thời.
+> **TL;DR:** System design không bắt đầu bằng vẽ hộp công nghệ. Nó bắt đầu bằng requirement và chỉ số: latency, throughput, availability, reliability, scalability, cost và consistency. Kiến trúc phổ biến gồm client, CDN, load balancer, app stateless, cache, database, queue và worker. Nhưng không phải hệ thống nào cũng cần đủ mọi thành phần ngay từ đầu; chỉ thêm thành phần khi có bottleneck hoặc requirement rõ.
 
-### 5 Chỉ số cốt lõi
+Một thiết kế tốt phải trả lời được:
 
-| Chỉ số | Mô tả | Đo bằng |
-|--------|-------|---------|
-| **Latency** | Thời gian request → response | P50, P95, P99 (ms) |
-| **Throughput** | Số requests xử lý được/giây | RPS, QPS |
-| **Availability** | % thời gian hệ thống hoạt động | Uptime %, SLA |
-| **Reliability** | Hoạt động đúng, không mất data | Error rate, MTBF |
-| **Scalability** | Xử lý tốt khi tải tăng | Cost per request at scale |
+- Hệ thống phục vụ ai?
+- Tải hiện tại và tải mục tiêu là bao nhiêu?
+- Latency nào user chấp nhận được?
+- Dữ liệu nào không được mất?
+- Khi một dependency chậm/lỗi, hệ thống degrade thế nào?
+- Trade-off nào được chọn và vì sao?
 
-**Availability table:**
-| Uptime | Downtime/năm |
-|--------|------------|
-| 99% | ~87 giờ |
-| 99.9% | ~8.7 giờ |
-| 99.99% | ~53 phút |
-| 99.999% | ~5 phút |
+### 1. Các chỉ số cốt lõi
 
-> **Latency ≠ Throughput:** Server phản hồi nhanh (10ms) nhưng chỉ xử lý 10 users đồng thời thì throughput vẫn thấp.
+| Chỉ số | Nghĩa | Cách đo phổ biến |
+|--------|------|------------------|
+| **Latency** | Một request mất bao lâu | P50, P95, P99 |
+| **Throughput** | Hệ thống xử lý được bao nhiêu | RPS, QPS, jobs/s, events/s |
+| **Availability** | Tỷ lệ thời gian hệ thống phục vụ được | uptime, successful request rate |
+| **Reliability** | Hệ thống có phục vụ đúng không | error rate, data loss, duplicate side effect |
+| **Scalability** | Tải tăng thì hệ thống mở rộng thế nào | cost/request, bottleneck, saturation |
+| **Durability** | Data đã commit có mất không | backup restore test, replication, RPO |
+| **Cost** | Chi phí để đạt mục tiêu | infra cost, ops cost, complexity |
 
-**Đừng chỉ nhìn average:** P95/P99 quan trọng hơn mean latency vì user thật thường gặp tail latency khi cache miss, GC pause, lock contention, hoặc downstream chậm. Một service có average 50ms nhưng P99 2s vẫn tạo trải nghiệm tệ.
-
-**Ví dụ SLI/SLO đơn giản:**
-| User journey | SLI | SLO gợi ý |
-|--------------|-----|----------|
-| Login | Tỷ lệ request thành công | 99.9% thành công trong 30 ngày |
-| Search | P95 latency | < 300ms |
-| Checkout | Error rate + duplicate charge | Error < 0.1%, duplicate charge = 0 |
-| Upload file | Completion rate | 99% upload < 60s cho file < 100MB |
-
-### Kiến trúc tổng quan điển hình
+Latency và throughput không giống nhau:
 
 ```
-User (Browser/App)
-        ↓
-   [CDN] ← static assets
-        ↓
-   [Load Balancer]
-       / | \
-    [App] [App] [App]  ← Stateless application servers
-       ↘  ↓  ↙
-    [Cache (Redis)]   ← Giảm tải DB
-        ↓
-  [Primary DB] → [Read Replicas]
-        ↓
-  [Message Queue] → [Background Workers]
+Latency thấp:
+  mỗi request trả trong 10ms
+
+Throughput cao:
+  xử lý được nhiều request/giây
 ```
 
-**Các thành phần:**
-- **Web Server (Nginx):** Serve static files, reverse proxy
-- **App Server (Flask/Django/Node):** Business logic
-- **Database:** Lưu dữ liệu lâu dài
-- **Cache (Redis):** Tốc độ RAM, tránh query DB mỗi lần
-- **CDN:** Static assets từ edge server gần user
-- **Message Queue:** Giao tiếp bất đồng bộ, smooth spikes
+Một service có latency thấp nhưng thread pool nhỏ vẫn có throughput thấp. Ngược lại, một batch system có throughput lớn nhưng latency từng job cao.
 
-### Failure Modes cần nghĩ ngay từ đầu
+### 2. Đừng dùng average latency làm chuẩn chính
+
+Average che mất tail latency.
+
+```
+99 requests: 50ms
+1 request:  5000ms
+
+Average có thể nhìn vẫn ổn,
+nhưng user dính request P99 sẽ thấy rất tệ.
+```
+
+Nên nhìn:
+
+- P50: trải nghiệm thường gặp.
+- P95/P99: tail latency.
+- Error rate.
+- Timeout rate.
+- Queue time.
+
+### 3. Availability và downtime
+
+Bảng dưới chỉ là xấp xỉ nếu tính theo năm 365 ngày:
+
+| Availability | Downtime/năm xấp xỉ |
+|--------------|---------------------|
+| 99% | 3.65 ngày |
+| 99.9% | 8.76 giờ |
+| 99.99% | 52.6 phút |
+| 99.999% | 5.26 phút |
+
+Availability cao không tự động đồng nghĩa correctness cao. Một payment API uptime 99.99% vẫn có thể không chấp nhận được nếu thỉnh thoảng charge hai lần.
+
+### 4. Golden Signals và USE Method
+
+**Golden Signals** thường dùng cho service:
+
+| Signal | Câu hỏi |
+|--------|---------|
+| **Latency** | Request mất bao lâu? |
+| **Traffic** | Hệ thống đang nhận bao nhiêu request? |
+| **Errors** | Bao nhiêu request lỗi hoặc trả sai? |
+| **Saturation** | CPU/thread/connection/queue còn dư không? |
+
+**USE Method** thường dùng cho resource:
+
+| Signal | Ví dụ |
+|--------|-------|
+| **Utilization** | CPU 70%, disk bandwidth 60% |
+| **Saturation** | run queue dài, thread pool full |
+| **Errors** | disk error, network drop, connection reset |
+
+CPU cao chưa chắc xấu. Queue đầy, timeout tăng, error tăng mới là dấu hiệu user bị ảnh hưởng.
+
+### 5. SLI, SLO, SLA
+
+| Khái niệm | Nghĩa |
+|-----------|------|
+| **SLI** | Metric đo được, ví dụ success rate hoặc P99 latency |
+| **SLO** | Mục tiêu nội bộ, ví dụ 99.9% request thành công trong 30 ngày |
+| **SLA** | Cam kết với khách hàng, thường có điều khoản pháp lý/penalty |
+
+Ví dụ:
+
+| User journey | SLI | SLO ví dụ |
+|--------------|-----|-----------|
+| Login | Tỷ lệ login thành công | 99.9% trong 30 ngày |
+| Search | P95 latency | dưới 300ms với query bình thường |
+| Checkout | Success rate và duplicate charge | lỗi dưới ngưỡng, duplicate charge phải được phát hiện/reconcile |
+| Upload | Completion rate | phần lớn upload hoàn tất trong ngưỡng product đặt ra |
+
+SLO phải gắn với trải nghiệm user, không chỉ gắn với CPU hoặc pod status.
+
+### 6. Kiến trúc tổng quan phổ biến
+
+```
+Client / Mobile / Browser
+        |
+       CDN
+        |
+  Load Balancer
+        |
+  App Servers (stateless)
+        |
+   +----+------------------+
+   |                       |
+ Cache                  Database
+   |                       |
+   |                 Read Replicas
+   |
+ Message Queue
+        |
+ Background Workers
+```
+
+Vai trò từng phần:
+
+| Thành phần | Vai trò |
+------------|--------|
+| **CDN** | Cache static asset hoặc content gần user |
+| **Load balancer** | Phân phối request, health check |
+| **App servers** | Chạy business logic, nên stateless nếu có thể |
+| **Cache** | Giảm latency và tải cho DB/downstream |
+| **Database** | Source of truth cho dữ liệu lâu dài |
+| **Read replica** | Scale read, nhưng có replication lag |
+| **Queue** | Tách xử lý async, hấp thụ spike |
+| **Worker** | Xử lý job nền: email, video, report, retry |
+
+Không phải app nào cũng cần tất cả. Một hệ thống nhỏ có thể bắt đầu bằng app + database + backup tốt. Cache, queue, replica, CDN được thêm khi requirement hoặc bottleneck xuất hiện.
+
+### 7. Failure modes cần nghĩ sớm
 
 | Thành phần | Lỗi thường gặp | Cách giảm rủi ro |
-|------------|----------------|------------------|
-| CDN | Cache stale, purge chậm | Versioned assets, cache-control rõ ràng |
-| Load Balancer | Health check sai | Separate readiness/liveness checks |
-| App Server | Memory leak, thread pool full | Autoscaling, timeouts, bulkhead |
-| Cache | Stampede, eviction, stale data | TTL jitter, stale-while-revalidate, cache metrics |
-| Database | Slow query, connection exhaustion | Index đúng, connection pool, query timeout |
-| Queue | Consumer lag, poison message | DLQ, retry policy, lag alert |
+------------|----------------|------------------|
+| CDN | cache stale, purge chậm | versioned assets, cache-control rõ |
+| Load balancer | health check sai | readiness/liveness tách biệt |
+| App server | thread pool full, memory leak | timeout, autoscale, bulkhead |
+| Cache | stampede, stale data, eviction | TTL jitter, lock, stale-while-revalidate |
+| Database | slow query, lock, connection exhaustion | index, pool, query timeout, migration an toàn |
+| Queue | consumer lag, poison message | DLQ, retry policy, lag alert |
+| External API | chậm/lỗi | timeout, circuit breaker, idempotency |
 
-**Rule of thumb:** Mỗi boundary network cần timeout. Mỗi retry cần backoff + jitter. Mỗi queue cần metric consumer lag. Mỗi cache cần strategy khi miss và khi stale.
+Rule of thumb:
 
-### Đọc thêm
+- Mỗi network call cần timeout.
+- Retry cần backoff + jitter + giới hạn.
+- Queue cần metric lag.
+- Cache cần chiến lược miss/stale/invalidation.
+- Database cần backup restore test, không chỉ backup job.
 
-- Google SRE Book — Service Level Objectives.
-- Martin Fowler — Circuit Breaker.
-- Brendan Gregg — USE Method: utilization, saturation, errors.
+### Checklist khi bắt đầu system design
+
+- [ ] Functional requirements là gì?
+- [ ] Non-functional requirements: latency, availability, consistency, durability?
+- [ ] QPS/read-write ratio/storage growth ước lượng ra sao?
+- [ ] Data nào là source of truth?
+- [ ] Thành phần nào nằm trên critical path?
+- [ ] Bottleneck đầu tiên có thể là gì?
+- [ ] Khi dependency lỗi, hệ thống retry, degrade hay fail fast?
+- [ ] Có metric nào chứng minh thiết kế đạt mục tiêu không?
+
+### Kết luận
+
+Kiến trúc không phải là danh sách công nghệ. Kiến trúc là cách bạn đạt requirement trong một tập trade-off cụ thể. Hãy bắt đầu bằng chỉ số và failure modes, rồi mới chọn CDN, cache, queue, replica hay service split.
 
 ---
 
-[← Trang chủ](../README.md) | [12. Consistency Models →](./12-consistency-models.md)
+[← 10. Batch & Stream Processing](../part2-distributed/10-batch-stream-processing.md) | [12. Consistency Models →](./12-consistency-models.md)

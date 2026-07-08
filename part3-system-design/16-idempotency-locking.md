@@ -4,61 +4,220 @@
 
 ## 16. Idempotency & Locking
 
-> **TL;DR:** Idempotency đảm bảo retry an toàn — thực hiện cùng request nhiều lần cho kết quả như một lần. Implement bằng cách gắn idempotency key (UUID) vào request và cache kết quả trên server. Locking có hai chiến lược: Pessimistic (lock trước, an toàn hơn, dùng cho giao dịch tài chính) và Optimistic (check khi commit, hiệu năng cao hơn, dùng khi ít conflict). Chọn sai chiến lược có thể dẫn đến deadlock hoặc lost update.
+> **TL;DR:** Idempotency giúp retry an toàn: một logical request chạy nhiều lần không được tạo side effect trùng. Nó đặc biệt quan trọng cho payment, order, webhook và queue consumer. Locking giúp bảo vệ dữ liệu khi nhiều transaction cạnh tranh: pessimistic locking khóa trước, optimistic locking kiểm tra version lúc ghi. Với distributed lock, lock lease chưa đủ; nếu lock bảo vệ tài nguyên bên ngoài, cần fencing token.
 
-### Idempotency — Tính bất biến
+Distributed systems luôn có retry:
 
-Thực hiện cùng request nhiều lần = thực hiện 1 lần.
+- Client timeout rồi gửi lại request.
+- Load balancer retry.
+- Worker crash rồi process lại message.
+- Webhook receiver trả 500, sender retry.
 
-**Tại sao quan trọng:** Mạng có thể lỗi → client retry → nếu không idempotent → đơn hàng trùng, trừ tiền 2 lần.
+Nếu operation không idempotent, retry có thể tạo lỗi nghiêm trọng.
 
-**Implement:** Gắn **idempotency key** (UUID) vào request. Server lưu key đã xử lý → trả kết quả cũ nếu key trùng.
+### 1. Idempotency là gì?
 
-GET, PUT, DELETE mặc định idempotent. POST và PATCH cần xử lý thêm.
+Idempotent nghĩa là gọi cùng một logical operation nhiều lần có cùng hiệu ứng như gọi một lần.
 
-### Implement Idempotency Key (Python example)
+```
+POST /payments
+idempotency_key = abc
+amount = 100
 
-```python
-import uuid
-import json
-import redis
-
-r = redis.Redis()
-
-def process_payment(amount: float, idempotency_key: str):
-    # Check if already processed
-    result = r.get(f"idem:{idempotency_key}")
-    if result:
-        return json.loads(result)  # Return cached result
-
-    # Process payment
-    transaction_id = str(uuid.uuid4())
-    # ... actual payment logic ...
-
-    response = {"transaction_id": transaction_id, "status": "success", "amount": amount}
-
-    # Cache result for 24 hours
-    r.setex(f"idem:{idempotency_key}", 86400, json.dumps(response))
-    return response
+Gọi 1 lần hay 5 lần:
+  -> chỉ được charge một lần
+  -> các lần sau trả lại kết quả cũ hoặc trạng thái đang xử lý
 ```
 
-**Flow hoạt động:**
+Response có thể khác nhau về status code hoặc metadata, nhưng side effect nghiệp vụ không được lặp.
+
+### 2. Khi nào cần idempotency key?
+
+| Operation | Cần không? | Vì sao |
+|-----------|------------|--------|
+| `GET /orders/1` | Thường không | Không tạo side effect |
+| `PUT /profile` | Thường idempotent theo resource | Replace cùng payload nhiều lần ổn |
+| `POST /payments` | Có | Tránh double charge |
+| `POST /orders` | Có nếu client có thể retry | Tránh tạo đơn trùng |
+| Queue consumer gửi email | Có hoặc dedupe | Tránh gửi trùng quá nhiều |
+| Webhook receiver | Có | Sender có thể retry cùng event |
+
+### 3. Idempotency record
+
+Server nên lưu idempotency key cùng:
+
+- Request payload hash.
+- Trạng thái: `processing`, `succeeded`, `failed`.
+- Kết quả response hoặc business reference.
+- Thời gian tạo/expire.
+- Owner/user/tenant để tránh key collision giữa khách hàng.
+
 ```
-Client → POST /payments { amount: 100, idempotency_key: "uuid-abc-123" }
-Server → kiểm tra Redis: key "idem:uuid-abc-123" có không?
-  ├── Có → trả về kết quả đã lưu (không xử lý lại)
-  └── Không → xử lý payment → lưu kết quả vào Redis với TTL 24h → trả về
+idempotency_key: pay_abc
+tenant_id: t1
+payload_hash: sha256(...)
+status: succeeded
+resource_id: payment_123
+response_body: {...}
+expires_at: ...
 ```
 
-### Pessimistic vs Optimistic Locking — Tham khảo [Phần 7](../part2-distributed/07-transactions.md)
+Nếu client dùng lại key với payload khác, server nên reject.
 
-| | Pessimistic | Optimistic |
-|-|------------|-----------|
-| Giả định | Luôn có conflict | Ít conflict |
-| Cách | Lock trước khi thao tác | Check khi commit (version number) |
-| Performance | Thấp khi concurrency cao | ✅ Cao |
-| Risk | Deadlock | Retry khi conflict |
-| Dùng khi | Giao dịch tài chính, xung đột thường xảy ra | Đọc nhiều ghi ít |
+### 4. Flow an toàn hơn cho payment/order
+
+```
+1. Client gửi request kèm idempotency key.
+2. Server insert idempotency record với unique constraint.
+3. Nếu key đã tồn tại:
+   - payload hash khác -> reject
+   - succeeded -> trả kết quả cũ
+   - processing -> trả 409/202 hoặc chờ tùy thiết kế
+4. Server xử lý business operation.
+5. Server lưu kết quả vào idempotency record.
+```
+
+Với operation quan trọng, nên lưu idempotency record trong database transaction cùng business state nếu có thể.
+
+Ví dụ schema đơn giản:
+
+```sql
+CREATE TABLE idempotency_keys (
+  tenant_id text NOT NULL,
+  key text NOT NULL,
+  payload_hash text NOT NULL,
+  status text NOT NULL,
+  response_json jsonb,
+  resource_id text,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  expires_at timestamptz,
+  PRIMARY KEY (tenant_id, key)
+);
+```
+
+### 5. Redis lock chỉ là minh họa
+
+Redis có thể dùng để giảm duplicate concurrent processing, nhưng không nên coi một lock Redis ngắn là đủ cho payment correctness.
+
+Rủi ro:
+
+- Process crash sau khi gọi payment provider nhưng trước khi lưu kết quả.
+- Lock hết hạn trong khi request vẫn đang xử lý.
+- Redis failover/loss tùy cấu hình.
+- Payload khác dùng lại cùng key.
+
+Với payment, nên:
+
+- Gửi idempotency key tới payment provider nếu provider hỗ trợ.
+- Lưu state trong database bền.
+- Có reconciliation job.
+- Thiết kế retry dựa trên trạng thái nghiệp vụ.
+
+### 6. Locking
+
+Locking bảo vệ critical section hoặc invariant khi nhiều transaction cạnh tranh.
+
+| | Pessimistic locking | Optimistic locking |
+|-|---------------------|--------------------|
+| Giả định | Conflict dễ xảy ra | Conflict hiếm |
+| Cách làm | Lock trước khi thao tác | Ghi kèm check version |
+| Khi conflict | Request chờ/timeout/deadlock | Một request fail và retry |
+| Hợp khi | Correctness quan trọng, conflict cao | Read nhiều write ít |
+
+### Pessimistic locking
+
+Ví dụ SQL:
+
+```sql
+BEGIN;
+
+SELECT *
+FROM inventory
+WHERE product_id = 123
+FOR UPDATE;
+
+UPDATE inventory
+SET quantity = quantity - 1
+WHERE product_id = 123
+  AND quantity > 0;
+
+COMMIT;
+```
+
+Điểm cần chú ý:
+
+- Transaction phải ngắn.
+- Luôn lock theo thứ tự nhất quán để giảm deadlock.
+- Có timeout.
+- Không gọi external API khi đang giữ lock nếu tránh được.
+
+### Optimistic locking
+
+Thêm version column.
+
+```sql
+UPDATE products
+SET name = 'New name',
+    version = version + 1
+WHERE id = 123
+  AND version = 7;
+```
+
+Nếu affected rows = 0, nghĩa là có người đã update trước. App đọc lại và retry hoặc báo conflict.
+
+Hợp khi:
+
+- Conflict thấp.
+- User có thể retry.
+- Muốn tránh giữ lock lâu.
+
+### Atomic conditional update
+
+Nhiều bài toán không cần lock explicit nếu dùng update có điều kiện.
+
+```sql
+UPDATE inventory
+SET quantity = quantity - 1
+WHERE product_id = 123
+  AND quantity > 0;
+```
+
+Nếu affected rows = 1, reserve thành công. Nếu 0, hết hàng.
+
+Đây thường là cách tốt cho decrement một row. Với invariant nhiều row, cần isolation/lock/constraint mạnh hơn.
+
+### Distributed lock và fencing token
+
+Distributed lock qua Redis/ZooKeeper/etcd có thể giúp coordination, nhưng lease có thể hết hạn trong lúc process bị pause.
+
+```
+Node A acquire lock -> token 10
+Node A pause
+Lock expire
+Node B acquire lock -> token 11
+Node A resume -> cố write với token 10
+Storage phải reject token 10
+```
+
+Nếu storage không kiểm tra fencing token, stale owner vẫn có thể ghi.
+
+Rule: distributed lock bảo vệ tài nguyên bên ngoài thì tài nguyên đó phải enforce token/version.
+
+### Checklist
+
+- [ ] Operation có thể được retry không?
+- [ ] Idempotency key scope theo tenant/user chưa?
+- [ ] Có lưu payload hash để phát hiện reuse sai không?
+- [ ] Có trạng thái `processing/succeeded/failed` không?
+- [ ] Crash giữa external call và lưu kết quả xử lý thế nào?
+- [ ] Consumer/webhook có dedupe theo event id không?
+- [ ] Lock có timeout không?
+- [ ] Có tránh giữ lock khi gọi external dependency không?
+- [ ] Distributed lock có fencing token không?
+
+### Kết luận
+
+Idempotency xử lý retry an toàn. Locking xử lý cạnh tranh khi ghi. Hai thứ này thường đi cùng nhau trong payment, order, inventory, webhook và queue consumer. Đừng chỉ thêm lock; hãy xác định side effect nào không được lặp và invariant nào không được phá.
 
 ---
 

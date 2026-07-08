@@ -2,74 +2,170 @@
 
 ## 31. Distributed Cache & ID Generation
 
-> **TL;DR:** Redis Cluster sharding dữ liệu tự động trên nhiều nodes với 16,384 hash slots. Cache Stampede xảy ra khi nhiều requests cùng lúc thấy cache miss — giải pháp là mutex lock hoặc background refresh. Unique ID: dùng Snowflake cho sortable IDs (64-bit, timestamp-based) hoặc ULID cho URL-safe sortable IDs.
+> **TL;DR:** Distributed cache như Redis/Memcached giúp giảm latency và tải backend, nhưng cache là derived data nên phải có strategy cho stale data, invalidation, stampede và hot key. Redis Cluster chia key theo 16,384 hash slots, nhưng multi-key operation chỉ an toàn trong cùng slot. ID generation có nhiều lựa chọn: auto-increment đơn giản, UUID phân tán, ULID/Snowflake sortable gần theo thời gian. Sortable ID không thay thế ordering nghiệp vụ chính xác.
 
-### Redis Cluster
+### 1. Redis Cluster
 
-Tự động sharding dữ liệu trên nhiều nodes.
+Redis Cluster chia key vào hash slots.
 
 ```
-Cluster: 3 master nodes, mỗi master có 1 replica
-16,384 hash slots chia đều cho 3 masters:
-  Master A: slots 0–5460
-  Master B: slots 5461–10922
-  Master C: slots 10923–16383
-
-key → CRC16(key) % 16384 → slot → master
+slot = CRC16(key) % 16384
 ```
 
-**Hash tag:** Nếu cần multi-key operation trên cùng shard, dùng `{}` để ép keys vào cùng slot.
+Các slot được phân bổ cho master nodes.
+
+```
+Master A: slots 0..5460
+Master B: slots 5461..10922
+Master C: slots 10923..16383
+```
+
+Client Redis Cluster-aware sẽ follow redirect như `MOVED`/`ASK` khi slot chuyển node.
+
+### Hash tags
+
+Multi-key operation cần keys cùng slot. Redis Cluster dùng hash tag trong `{}`.
 
 ```
 cart:{user123}:items
 cart:{user123}:meta
 ```
 
-**Lưu ý production:**
-- Redis Cluster không hỗ trợ transaction multi-key trên nhiều slots.
-- Replica chủ yếu tăng availability, không thay thế persistent database.
-- Khi resharding/failover, client phải hiểu redirect `MOVED`/`ASK`.
+Cả hai key hash theo `user123`, nên vào cùng slot.
 
-### Cache Stampede (Thundering Herd)
+Không dùng hash tag bừa bãi vì có thể tạo hot slot nếu quá nhiều key cùng tag.
+
+### Redis Cluster lưu ý
+
+- Không hỗ trợ transaction multi-key qua nhiều slots.
+- Replica giúp availability/read scaling tùy cấu hình, không biến Redis thành source of truth bền như database.
+- Failover/resharding cần client xử lý redirect.
+- Hot key vẫn làm một shard quá tải dù key phân bố đều.
+- Persistence Redis phụ thuộc AOF/RDB/config; đừng dùng cache như database nếu không chấp nhận mất dữ liệu.
+
+### 2. Cache consistency
+
+Cache thường là derived data.
 
 ```
-Key hết hạn → 1,000 requests cùng lúc thấy cache miss
-→ 1,000 requests cùng query DB → DB sập!
+Source of truth: database
+Derived: Redis cache
 ```
 
-→ Chi tiết giải pháp xem [Phần 14 — Cache Stampede](../part3-system-design/14-scaling-lb-cache-queue.md#cache-stampede)
+Nếu cache sai, phải biết:
 
-**Cache consistency:** Cache thường là derived data, không phải source of truth. Với dữ liệu critical như balance/payment state, ưu tiên đọc từ DB hoặc dùng cache chỉ cho non-critical projection.
+- stale bao lâu thì chấp nhận?
+- rebuild từ đâu?
+- invalidation khi write thế nào?
+- cache miss có làm DB sập không?
 
-### Unique ID Generation
+### Invalidation strategies
 
-**UUID v4:** 128-bit random. Globally unique nhưng không sortable, lớn.
+| Strategy | Cách làm | Đánh đổi |
+|----------|----------|----------|
+| **TTL** | Key tự hết hạn | Đơn giản, có stale |
+| **Delete-on-write** | Ghi DB xong xóa cache | Race condition nếu concurrent read/write |
+| **Write-through** | Ghi DB và cache trong write path | Write chậm hơn, logic phức tạp |
+| **Versioned key** | Key chứa version | Tốn memory, cần cleanup |
+| **Event invalidation** | Publish event để xóa/update cache | Có lag/mất event nếu không đảm bảo |
 
-**Snowflake (Twitter):** 64-bit ID = timestamp (41 bits) + datacenter_id (5) + machine_id (5) + sequence (12).
-- Sortable theo thời gian
-- ~4,096 IDs/ms/machine
-- Vấn đề: phụ thuộc clock (clock skew gây vấn đề)
+### Cache stampede và hot key
 
-**ULID:** 128-bit, sortable, URL-safe, monotonically increasing trong cùng millisecond.
+Stampede:
 
-| Cách tạo ID | Dùng khi | Trade-off |
-|-------------|----------|-----------|
-| Auto-increment DB | Một primary DB, cần đơn giản | Bottleneck, lộ growth rate |
-| UUID v4 | Distributed, không cần sort | Index fragmentation, dài |
-| Snowflake | Cần sortable, throughput cao | Phải quản lý clock và worker ID |
-| ULID | Cần URL-safe, sort gần theo thời gian | 128-bit, vẫn cần monotonic implementation đúng |
+```
+Key hot expire
+Nhiều request cùng miss
+Tất cả cùng query DB
+```
 
-**Mitigate clock skew cho Snowflake:**
-- Detect clock rollback và tạm dừng phát ID nếu lệch nhỏ.
-- Gắn worker ID duy nhất qua config/coordination service.
-- Monitor duplicate ID và clock drift như production signal.
+Cách giảm:
 
-### Đọc thêm
+- singleflight/mutex,
+- TTL jitter,
+- stale-while-revalidate,
+- early refresh,
+- cache warming.
 
-- Redis Cluster specification — hash slots, MOVED/ASK redirects.
-- Twitter Snowflake — time-sortable 64-bit IDs.
-- ULID specification — lexicographically sortable identifiers.
+Hot key:
+
+```
+Một key được đọc quá nhiều
+-> một Redis shard CPU/network cao
+```
+
+Cách giảm tùy bài toán:
+
+- local in-process cache ngắn hạn,
+- replicate hot data,
+- split key nếu dữ liệu cho phép,
+- CDN/edge cache với public content.
+
+### 3. ID generation
+
+| ID | Hợp khi | Đánh đổi |
+|----|--------|----------|
+| **Auto-increment** | Một primary DB, đơn giản | Bottleneck/khó multi-writer, lộ growth |
+| **UUID v4** | Phân tán, không cần sort | 128-bit dài, random làm index locality kém hơn |
+| **UUID v7** | Cần UUID có tính time-ordered | Cần runtime/library hỗ trợ đúng |
+| **ULID** | URL-safe, sort gần theo thời gian | 128-bit, monotonic behavior tùy implementation |
+| **Snowflake-style** | 64-bit, time-based, throughput cao | Phải quản lý clock và worker id |
+| **Sequence per aggregate** | Cần ordering chính xác trong một stream/entity | Cần coordination trong aggregate đó |
+
+### Snowflake-style ID
+
+Một format phổ biến:
+
+```
+timestamp bits + worker/datacenter bits + sequence bits
+```
+
+Ý tưởng:
+
+- timestamp giúp sort gần theo thời gian,
+- worker id tránh collision giữa máy,
+- sequence xử lý nhiều ID trong cùng millisecond.
+
+Rủi ro:
+
+- clock rollback,
+- worker id trùng,
+- sequence overflow trong cùng time unit,
+- ordering không tuyệt đối giữa region/máy.
+
+Mitigation:
+
+- cấp worker id qua config/coordination rõ,
+- detect clock rollback và pause/fail,
+- monitor duplicate/id generation errors,
+- nếu cần ordering tuyệt đối trong chat/order log, dùng sequence theo conversation/order aggregate.
+
+### Sortable ID không phải business ordering
+
+ULID/Snowflake giúp index locality và debug dễ hơn, nhưng không chứng minh event A xảy ra trước event B trong distributed system.
+
+Với chat:
+
+```
+conversation_id + server_assigned_sequence
+```
+
+thường đáng tin hơn chỉ sort theo timestamp/id.
+
+### Checklist
+
+- [ ] Cache là source of truth hay derived data?
+- [ ] Stale bao lâu thì chấp nhận?
+- [ ] Có chống stampede/hot key không?
+- [ ] Redis failover/resharding client xử lý được không?
+- [ ] ID cần global unique hay chỉ unique trong scope?
+- [ ] ID cần sortable gần theo thời gian hay ordering tuyệt đối?
+- [ ] Clock rollback/worker id collision xử lý thế nào?
+
+### Kết luận
+
+Distributed cache giúp scale read nhưng thêm consistency risk. Distributed ID giúp nhiều node tạo ID độc lập nhưng không giải quyết ordering nghiệp vụ. Với cả hai, hãy bắt đầu từ requirement: stale được không, mất được không, sort gần hay order đúng tuyệt đối.
 
 ---
 
-[← 30. Real-time Communication](./30-realtime-communication.md) | [Trang chủ](../README.md) | [32. Object Storage & File Handling →](./32-object-storage.md)
+[← 30. Real-time Communication](./30-realtime-communication.md) | [32. Object Storage & File Handling →](./32-object-storage.md)

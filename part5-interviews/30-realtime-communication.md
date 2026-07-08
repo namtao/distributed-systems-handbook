@@ -2,83 +2,195 @@
 
 ## 30. Real-time Communication
 
-> **TL;DR:** Có 4 cơ chế realtime: Short Polling (đơn giản nhưng lãng phí), Long Polling (ít real-time), SSE (server push một chiều, tốt cho streaming), WebSocket (bidirectional, tốt nhất cho chat/game). Scale WebSocket qua Redis Pub/Sub để route message giữa nhiều servers.
+> **TL;DR:** Realtime communication có nhiều mức: polling đơn giản nhưng lãng phí, long polling giảm độ trễ hơn, SSE phù hợp server push một chiều, WebSocket phù hợp hai chiều như chat/collaboration/game. Protocol chỉ giải quyết kênh truyền; message ordering, persistence, ACK, retry, missed message sync và idempotency vẫn phải được thiết kế ở tầng application.
 
-### Polling
+Không phải mọi "realtime" đều cần WebSocket. Hãy hỏi:
 
-**Short Polling:** Client hỏi server định kỳ. Đơn giản, lãng phí khi không có data.
+- Client có cần gửi liên tục lên server không?
+- Server chỉ push updates xuống client thôi có đủ không?
+- Delay chấp nhận được là giây hay mili-giây?
+- Message có được phép mất không?
+- Có cần resume sau reconnect không?
 
-**Long Polling:** Client giữ kết nối mở, server reply khi có data, client reconnect ngay sau.
+### So sánh nhanh
+
+| Cơ chế | Direction | Hợp khi | Điểm đau |
+|--------|-----------|---------|----------|
+| **Short polling** | Client hỏi định kỳ | Đơn giản, update thưa | Lãng phí request, latency phụ thuộc interval |
+| **Long polling** | Client giữ request chờ data | Cần push giả lập qua HTTP | Quản lý reconnect/timeout |
+| **SSE** | Server -> client | Notification, progress, stream text/event | Một chiều |
+| **WebSocket** | Hai chiều | Chat, collaboration, game, trading UI | Quản lý connection state/backpressure |
+| **Push notification** | Server -> mobile OS -> device | User offline/mobile | Không đảm bảo realtime tuyệt đối, phụ thuộc platform |
+
+### Short polling
+
+Client gọi định kỳ:
+
+```
+GET /notifications every 10s
+```
+
+Ưu điểm: dễ làm, dễ cache, dùng HTTP bình thường.
+
+Nhược điểm: nhiều request rỗng, delay tối đa gần bằng polling interval.
+
+Hợp khi update không thường xuyên và delay vài giây/chục giây chấp nhận được.
+
+### Long polling
+
+Client gửi request, server giữ mở cho tới khi có data hoặc timeout.
+
+```
+Client -> GET /events
+Server giữ request
+Có event -> trả response
+Client reconnect ngay
+```
+
+Hợp khi cần server push nhưng chưa muốn WebSocket/SSE hoặc môi trường proxy hạn chế.
 
 ### Server-Sent Events (SSE)
 
-Server đẩy data xuống client qua 1 HTTP connection tồn tại lâu dài. **Chỉ một chiều.**
+SSE là HTTP response dạng `text/event-stream`, server đẩy event xuống client.
 
-```
-Client: GET /events
-Server: Content-Type: text/event-stream
-        data: {"type": "notification", "msg": "Order shipped"}
-        data: {"type": "ping"}  ← tiếp tục push
+```http
+GET /events
+Accept: text/event-stream
 ```
 
-- Đơn giản, auto-reconnect, native browser support
-- Phù hợp: live feed, AI streaming responses, progress updates
+```
+event: notification
+data: {"message":"Order shipped"}
+```
+
+**Hợp khi:**
+
+- Server push một chiều.
+- Live notification.
+- Progress update.
+- Streaming text/event.
+
+**Không hợp khi:**
+
+- Client cần gửi realtime liên tục.
+- Cần binary frame.
+- Cần control protocol hai chiều.
 
 ### WebSocket
 
-**Bidirectional, persistent connection.**
+WebSocket mở connection persistent hai chiều.
+
 ```
-Client → [WS Handshake] → Server → [Connection established]
-Client ←→ Server (full-duplex, low latency)
+Client <-> WebSocket Server
 ```
 
-- Phù hợp: chat, game multiplayer, live collaboration
+**Hợp khi:**
 
-### So sánh
+- Chat.
+- Multiplayer game.
+- Collaborative editing.
+- Live cursor/presence.
+- Trading/market dashboard cần interaction hai chiều.
 
-| | Short Poll | Long Poll | SSE | WebSocket |
-|-|-----------|----------|-----|-----------|
-| Direction | Client→Server | Client→Server | Server→Client | Bidirectional |
-| Protocol | HTTP | HTTP | HTTP | WS |
-| Latency | Cao | Trung bình | Thấp | Thấp nhất |
-| Dùng khi | Đơn giản, ít real-time | Cần ít real-time | Push notifications, streaming | Chat, game |
+**Đánh đổi:**
+
+- Server phải giữ connection state.
+- Cần heartbeat/ping-pong.
+- Cần reconnect/resume.
+- Load balancer/proxy timeout phải cấu hình đúng.
+- Backpressure khi client đọc chậm.
 
 ### Scale WebSocket
 
-1 WebSocket = 1 kết nối mở. 1 server xử lý ~100K concurrent connections (max).
-
-**Vấn đề:** User A (server 1) muốn nhắn tin User B (server 2)?
+Một user đang nối vào một WebSocket server cụ thể.
 
 ```
-[Client A] → [WS Server 1] → [Redis Pub/Sub] → [WS Server 2] → [Client B]
+User A -> WS Server 1
+User B -> WS Server 2
+
+A gửi B:
+WS1 -> message bus/store -> WS2 -> B
 ```
 
-Redis Pub/Sub là message bus giữa WS servers → session không cần sticky.
+Các thành phần thường có:
 
-### Decision Tree: Chọn Realtime Protocol
+- connection registry: user nào đang ở server nào,
+- message bus giữa WS servers,
+- persistent store cho message quan trọng,
+- heartbeat để phát hiện connection chết,
+- reconnect protocol.
+
+Redis Pub/Sub có thể dùng cho prototype hoặc message không cần persistence. Với chat/notification quan trọng, cần store hoặc broker/log có persistence, hoặc database inbox để client sync missed messages.
+
+### Delivery semantics
+
+WebSocket không tự đảm bảo message business đã được lưu hoặc đã đến người nhận.
+
+Với chat quan trọng:
 
 ```
-Cần bidirectional real-time?
-  Yes → WebSocket
-  No → Chỉ cần server push?
-    Yes → SSE (simpler, auto-reconnect, HTTP/2 friendly)
-    No → Cần thỉnh thoảng check?
-      Delay < 30s OK → Long Polling
-      Delay không quan trọng → Short Polling
-
-Use SSE khi:
-- Server push notifications, live updates
-- AI streaming responses (ChatGPT dùng SSE)
-- News feeds, live scores
-- Không cần send từ client sau khi connect
-
-Use WebSocket khi:
-- Chat applications
-- Real-time collaboration (Google Docs)
-- Multiplayer games
-- Trading platforms (bi-directional tick data)
+1. Client gửi message với client_message_id.
+2. Server validate và lưu vào message store.
+3. Server gán server_message_id/sequence.
+4. Server publish tới recipient connection.
+5. Recipient ACK.
+6. Nếu reconnect, client sync messages after last_seen_id.
 ```
+
+Cần:
+
+- message ID,
+- idempotency/deduplication,
+- persistence trước khi ACK với sender nếu không được mất,
+- retry/resync sau reconnect,
+- ordering theo conversation nếu cần.
+
+### Presence và typing indicator
+
+Presence/typing thường không cần durability mạnh.
+
+```
+heartbeat mỗi N giây
+Redis key presence:{user_id} TTL
+typing event TTL ngắn
+```
+
+Stale vài giây thường chấp nhận được. Đừng dùng cùng guarantee đắt như message persistence cho presence nếu không cần.
+
+### Decision tree
+
+```
+Chỉ cần cập nhật thỉnh thoảng?
+  -> Short polling
+
+Cần server push nhưng một chiều?
+  -> SSE
+
+Cần hai chiều, latency thấp?
+  -> WebSocket
+
+Mobile user offline?
+  -> Push notification + inbox/sync khi mở app
+
+Message không được mất?
+  -> Persistent store + ACK + resync, bất kể protocol nào
+```
+
+### Checklist
+
+- [ ] Delay tối đa chấp nhận được là bao nhiêu?
+- [ ] Một chiều hay hai chiều?
+- [ ] Có cần binary không?
+- [ ] Message có được mất không?
+- [ ] Có cần ordering theo user/conversation không?
+- [ ] Reconnect sync thế nào?
+- [ ] Backpressure khi client chậm thế nào?
+- [ ] Presence có cần chính xác tuyệt đối không?
+
+### Kết luận
+
+WebSocket không phải câu trả lời mặc định cho realtime. Chọn protocol theo direction, latency và delivery requirement. Với dữ liệu quan trọng, persistence/ACK/resync quan trọng hơn bản thân protocol.
 
 ---
 
-[← 29. Rate Limiting](./29-rate-limiting.md) | [Trang chủ](../README.md) | [31. Distributed Cache & ID Generation →](./31-distributed-cache-ids.md)
+[← 29. Rate Limiting](./29-rate-limiting.md) | [31. Distributed Cache & ID Generation →](./31-distributed-cache-ids.md)

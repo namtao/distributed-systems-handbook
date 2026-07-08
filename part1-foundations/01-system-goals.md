@@ -2,123 +2,340 @@
 
 ## 1. Ba mục tiêu của mọi hệ thống
 
-> **TL;DR:** Mục này giải thích ba thuộc tính cốt lõi mà mọi hệ thống dữ liệu đều phải đạt được: Reliability (hoạt động đúng khi có sự cố), Scalability (đáp ứng khi tải tăng), và Maintainability (dễ vận hành và phát triển về lâu dài). Hiểu ba mục tiêu này giúp bạn đưa ra quyết định thiết kế có lý do rõ ràng thay vì đoán mò. Đây là nền tảng tư duy trước khi đi vào chi tiết kỹ thuật.
+> **TL;DR:** Hệ thống tốt không chỉ là "chạy được". Nó phải đáng tin cậy khi có lỗi, mở rộng được khi tải tăng, và dễ vận hành/thay đổi trong nhiều năm. Ba mục tiêu nền tảng là **Reliability** (hoạt động đúng trong fault model đã định nghĩa), **Scalability** (giữ hiệu năng chấp nhận được khi tải tăng), và **Maintainability** (team có thể hiểu, vận hành, sửa và phát triển hệ thống an toàn).
 
-Mọi hệ thống dữ liệu — dù là website đơn giản hay hệ thống xử lý tỉ giao dịch — đều cần đạt 3 mục tiêu này.
+Mọi quyết định kiến trúc đều là trade-off giữa ba mục tiêu này.
 
-### Reliability — Đáng tin cậy
-
-**Là:** Hệ thống hoạt động đúng kể cả khi có sự cố.
-
-**Phân biệt quan trọng:**
-- **Fault (lỗi bộ phận):** Một server hỏng, một ổ cứng chết, một bug xảy ra
-- **Failure (thất bại toàn hệ thống):** App không phục vụ được người dùng
-
-Mục tiêu là **tolerant of faults** — thiết kế để fault KHÔNG dẫn đến failure.
-
-**3 loại fault:**
-
-| Loại | Ví dụ | Giải pháp |
-|------|-------|-----------|
-| **Hardware** | Ổ cứng hỏng (MTTF ~10 năm; 10,000 ổ → 1 cái hỏng/ngày) | RAID, dual power, redundant servers |
-| **Software** | Bug nằm im hàng tháng, bùng phát khi đủ điều kiện | Testing, canary deployment, circuit breaker |
-| **Human** | Nguyên nhân #1 của outage thực tế | Sandbox, rollback easy, monitoring tốt |
-
-### Scalability — Khả năng mở rộng
-
-**Quan trọng:** "Scalable" không phải có/không. Phải hỏi: *"Nếu tải tăng theo cách X, hệ thống phản ứng thế nào?"*
-
-**Case study Twitter (2012):**
-- Post tweet: 4,600 req/s (peak 12,000)
-- Đọc home timeline: 300,000 req/s
-
-*Vấn đề fan-out:* User bình thường có 75 followers → 1 tweet → 75 writes. Nhưng Lady Gaga có 30M followers → 1 tweet → 30M writes. Không thể ghi kịp!
-
-**Giải pháp Twitter (hybrid):**
 ```
-99% users → Pre-compute timeline khi post (write nhiều hơn, read nhanh)
-Celebrities → Không fan-out; merge tweets khi read timeline
+Reliable nhưng quá phức tạp -> khó maintain
+Scale rất xa nhưng vận hành đắt -> chưa chắc phù hợp
+Code nhanh ra mắt nhưng không có backup -> rủi ro production
 ```
 
-**Đo hiệu năng đúng cách — Dùng Percentiles:**
+### So sánh nhanh
+
+| Mục tiêu | Câu hỏi chính | Ví dụ failure nếu làm kém |
+|----------|---------------|----------------------------|
+| **Reliability** | Khi có lỗi, hệ thống có phục vụ đúng không? | mất dữ liệu, double charge, checkout down |
+| **Scalability** | Khi tải tăng, latency/cost có còn chấp nhận được không? | DB quá tải, P99 tăng mạnh, queue lag |
+| **Maintainability** | Team có hiểu, vận hành và thay đổi hệ thống an toàn không? | deploy sợ hãi, debug mò, migration nguy hiểm |
+
+Không có hệ thống nào tối ưu mọi thứ vô hạn. Ta cần biết mục tiêu nào quan trọng nhất với từng bài toán.
+
+### 1. Reliability
+
+Reliability nghĩa là hệ thống tiếp tục phục vụ đúng trong các lỗi đã dự đoán.
+
+Điểm quan trọng: reliability không có nghĩa là "không bao giờ lỗi". Production luôn có lỗi:
+
+- server chết,
+- disk đầy,
+- network timeout,
+- deploy lỗi,
+- dependency chậm,
+- người vận hành thao tác sai.
+
+Reliability là thiết kế để lỗi cục bộ không dễ biến thành sự cố toàn hệ thống.
+
+### Fault vs Failure
+
+| Khái niệm | Nghĩa |
+|-----------|------|
+| **Fault** | Một thành phần bị lỗi |
+| **Failure** | Hệ thống không còn phục vụ đúng cho user |
+
+Ví dụ:
+
+```
+Fault:
+  một app server chết
+  một replica DB lag
+  payment gateway timeout
+
+Failure:
+  user không checkout được
+  tiền bị trừ hai lần
+  data đã commit bị mất
+```
+
+Mục tiêu là fault tolerance: fault xảy ra nhưng không dễ dẫn đến failure.
+
+### Reliability không chỉ là uptime
+
+| Mục tiêu nhỏ | Câu hỏi |
+|--------------|---------|
+| **Availability** | Hệ thống có trả lời request không? |
+| **Durability** | Data đã commit có mất không? |
+| **Correctness** | Kết quả có đúng không? |
+| **Recovery** | Lỗi xảy ra thì phục hồi bao lâu? |
+| **Isolation** | Lỗi ở một phần có lan sang phần khác không? |
+
+Ví dụ payment: uptime cao vẫn chưa đủ nếu thỉnh thoảng charge hai lần. Với hệ tài chính, correctness có thể quan trọng hơn availability.
+
+### Chỉ số reliability
 
 | Chỉ số | Nghĩa |
-|--------|-------|
-| **P50** | 50% requests nhanh hơn | Trải nghiệm "bình thường" |
-| **P95** | 5% requests chậm hơn | Outliers bắt đầu ảnh hưởng |
-| **P99** | 1% requests chậm hơn | Đây mới là số cần quan tâm |
-| **P999** | 1/1000 chậm hơn | VIP customers bị ảnh hưởng |
+|--------|------|
+| **MTBF** | Trung bình bao lâu xảy ra lỗi |
+| **MTTR** | Trung bình bao lâu phục hồi |
+| **RTO** | Business chịu downtime tối đa bao lâu |
+| **RPO** | Business chịu mất tối đa bao nhiêu data |
+| **Error rate** | Tỷ lệ request lỗi |
+| **Blast radius** | Lỗi ảnh hưởng bao nhiêu user/tính năng |
 
-*Tại sao không dùng average?* 99 request mất 10ms + 1 request mất 1000ms → average = 19.9ms (trông ổn!), nhưng 1 user đang chờ 1 giây.
+RTO/RPO là business decision. Kỹ thuật chỉ đưa ra cost và phương án.
 
-**Hai hướng scale:**
+### Pattern tăng reliability
+
+| Pattern | Giải quyết |
+|---------|------------|
+| **Replication** | Node chết vẫn còn bản sao |
+| **Health check + load balancer** | Không route traffic vào node lỗi |
+| **Timeout** | Không chờ vô hạn |
+| **Retry + backoff + jitter** | Vượt lỗi tạm thời mà không tạo retry storm |
+| **Circuit breaker** | Downstream lỗi không kéo sập caller |
+| **Bulkhead** | Cô lập tài nguyên giữa dependency |
+| **Idempotency key** | Retry mutating request không tạo side effect trùng |
+| **Backup + restore test** | Phục hồi khi data hỏng/xóa nhầm |
+
+Retry dễ dùng sai:
 
 ```
-Vertical (scale-up):   [1 server 64GB] → [1 server 128GB]   (giới hạn, đắt)
-Horizontal (scale-out): [4 server 16GB] → [8 server 16GB]   (gần vô hạn, phức tạp)
+Tốt:
+  retry request idempotent với backoff + jitter
+
+Nguy hiểm:
+  payment timeout -> retry mù -> double charge
+  10,000 client retry ngay -> dependency càng sập
 ```
 
-**Elastic Scaling (Auto-scaling):**
+### 2. Scalability
+
+Scalability nghĩa là hệ thống giữ được hiệu năng/cost chấp nhận được khi tải tăng.
+
+Scalable không đồng nghĩa nhanh. Một hệ thống có thể nhanh ở 1,000 RPS nhưng sập ở 2,000 RPS.
+
+Khi nói "scale", phải nói rõ:
+
+- tải tăng theo chiều nào?
+- từ mức nào lên mức nào?
+- chỉ số nào vẫn phải giữ?
+
+Ví dụ câu hỏi tốt:
+
+- P99 latency có dưới 200ms khi RPS tăng 10 lần không?
+- Dữ liệu từ 100GB lên 10TB thì backup/query còn chạy được không?
+- Một tenant lớn bất thường có làm nóng một shard không?
+- Queue lag tăng thì hệ thống degrade thế nào?
+
+### Load parameters
+
+| Loại tải | Ví dụ |
+|----------|-------|
+| **Traffic** | RPS/QPS, peak factor, concurrent connections |
+| **Data size** | tổng dung lượng, rows/documents, growth/day |
+| **Read/write ratio** | 99% read khác rất xa 50/50 |
+| **Fan-out** | một action tạo bao nhiêu work phía sau |
+| **Hot key/tenant** | một key/user/tenant nhận traffic vượt trội |
+| **Payload size** | response 1KB khác response 5MB |
+
+Không có load parameter thì câu "hệ thống scale được không" gần như vô nghĩa.
+
+### Percentile latency
+
+Không chỉ nhìn average. Dùng percentile:
+
+| Metric | Nghĩa |
+|--------|------|
+| **P50** | 50% request nhanh hơn mức này |
+| **P95** | 95% request nhanh hơn mức này |
+| **P99** | 99% request nhanh hơn mức này |
+
+Tail latency thường là nơi user thật khó chịu nhất.
+
 ```
-Traffic thường ngày:  [Server×2]
-Flash sale 11/11:     [Server×8]  ← cloud tự thêm
-Sau flash sale:       [Server×2]  ← cloud tự xóa
-```
-→ Cloud providers tự động thêm/xóa servers theo metrics (CPU, request count).
-→ **Quan trọng:** Chỉ hoạt động khi application là **stateless** — không lưu session trong RAM server.
+99 request: 10ms
+1 request: 1000ms
 
-**Stateless vs Stateful:**
-```
-❌ Stateful (không scale được):
-   User login → session lưu trong RAM Server 1
-   Load balancer gửi request sau → Server 2 → "chưa đăng nhập"!
-
-✅ Stateless (scale được):
-   User login → session lưu trong Redis (shared)
-   Bất kỳ server nào cũng đọc được → thêm/xóa servers tự do
+Average nhìn ổn hơn thực tế,
+nhưng vẫn có user chờ 1 giây.
 ```
 
-**Head-of-line blocking — tại sao không dùng average:**
+### Scale up vs scale out
+
+**Vertical scaling / scale-up**
+
 ```
-Server xử lý nhiều requests đồng thời:
-├─ Request 1: 10ms  ✅
-├─ Request 2: 10ms  ✅
-├─ Request 3: 10ms  ✅
-├─ Request 4: 10ms  ✅
-└─ Request 5: 1000ms  ← CHẬM, block queue!
-
-Request 6, 7, 8... phải chờ request 5 xong
-→ Họ thấy response time cao dù bản thân request đơn giản
+1 server 64GB RAM -> 1 server 128GB RAM
 ```
-→ Luôn measure latency **phía client** (end-to-end), không chỉ server-side processing time.
 
-**Tại sao Twitter phải dùng Cách 2?**
+Đơn giản hơn, nhưng có giới hạn phần cứng và chi phí tăng nhanh.
 
-Đây là query chạy với **Cách 1 (đọc real-time):**
-```sql
-SELECT tweets.*, users.*
-FROM tweets
-JOIN users   ON tweets.sender_id = users.id
-JOIN follows ON follows.followee_id = users.id
-WHERE follows.follower_id = :current_user
-ORDER BY tweets.created_at DESC
-LIMIT 100;
+**Horizontal scaling / scale-out**
+
 ```
-Chạy query này **300,000 lần/giây** → JOIN ba bảng lớn → Database bị quá tải. Đây là lý do Twitter phải pre-compute timelines.
+4 servers -> 8 servers
+```
 
-### Maintainability — Dễ bảo trì
+Đi xa hơn, nhưng tạo vấn đề distributed systems: load balancing, replication, partitioning, consistency, observability.
 
-Thực tế: chi phí lớn nhất của phần mềm là **sau khi viết xong** — vận hành, sửa bug, thêm tính năng.
+### Stateless service
 
-3 nguyên tắc:
-1. **Operability:** Dễ monitor, deploy, debug. Có runbooks, dashboards, clear ownership.
-2. **Simplicity:** Tránh complexity không cần thiết (KISS — Keep It Simple). Complexity là kẻ thù: nó làm bug khó tìm, refactor khó thực hiện, onboarding mất nhiều thời gian hơn.
-3. **Evolvability:** Dễ thay đổi khi requirements thay đổi. Agile + TDD giúp evolvability — code dễ test = dễ refactor = dễ thay đổi.
+Tầng app dễ scale hơn nếu stateless.
 
-**Complexity ẩn (Accidental Complexity):** Martin Fowler phân biệt:
-- **Essential complexity:** Bản chất phức tạp của bài toán (không thể tránh)
-- **Accidental complexity:** Phức tạp do implementation kém — dùng abstraction sai, không tách concerns, coupling chặt. **Đây là thứ cần loại bỏ.**
+```
+Stateful:
+  session nằm trong RAM server 1
+  request sau vào server 2 -> không biết user
+
+Stateless:
+  session/token/cache nằm ngoài app server
+  bất kỳ server nào xử lý được
+```
+
+Nhưng scale app server không giải quyết bottleneck DB. Nếu DB là cổ chai, thêm app server chỉ làm DB quá tải nhanh hơn.
+
+### Pattern tăng scalability
+
+| Pattern | Khi dùng |
+|---------|----------|
+| **Cache** | Read-heavy, stale chấp nhận được |
+| **Read replica** | Tách read khỏi primary, chấp nhận lag |
+| **Queue** | Xử lý async, hấp thụ spike |
+| **Partitioning/sharding** | Data/load quá lớn cho một node |
+| **CDN** | Static/media/public content gần user |
+| **Precompute/materialized view** | Query đắt nhưng pattern lặp lại |
+| **Backpressure/rate limit** | Bảo vệ hệ thống khi overload |
+
+### 3. Maintainability
+
+Maintainability nghĩa là hệ thống dễ hiểu, dễ vận hành và dễ thay đổi.
+
+Chi phí lớn của phần mềm thường nằm sau khi viết xong:
+
+- debug production,
+- onboarding người mới,
+- migrate schema,
+- thêm feature,
+- xử lý incident,
+- nâng cấp dependency,
+- đổi requirement.
+
+Một hệ thống chạy được hôm nay nhưng không ai dám sửa sau 6 tháng là hệ thống maintainability kém.
+
+### Operability
+
+Hệ thống dễ vận hành cần:
+
+- metrics cho latency/error/traffic/saturation,
+- logs có correlation ID,
+- traces cho request qua nhiều service,
+- alert ít nhưng đúng,
+- runbook cho incident phổ biến,
+- deploy/rollback rõ,
+- ownership rõ.
+
+Ví dụ:
+
+```
+Khó debug:
+  user báo checkout chậm
+  log rải ở 5 service, không có trace_id
+
+Dễ debug hơn:
+  trace cho thấy Inventory Service mất 2.5s
+```
+
+### Simplicity
+
+Simplicity không phải ít dòng code nhất. Nó là ít khái niệm thừa, ít coupling ẩn, và mental model rõ.
+
+Complexity thường đến từ:
+
+- abstraction quá sớm,
+- microservices khi domain chưa rõ,
+- shared database giữa services,
+- business rule rải rác,
+- async flow không tracing,
+- config quá nhiều nhánh.
+
+Phân biệt:
+
+| Loại complexity | Nghĩa |
+|-----------------|------|
+| **Essential** | Độ phức tạp vốn có của domain |
+| **Accidental** | Độ phức tạp do thiết kế/implementation tạo thêm |
+
+Mục tiêu là giảm accidental complexity.
+
+### Evolvability
+
+Hệ thống dễ thay đổi thường có:
+
+- module/service boundary rõ,
+- API backward-compatible,
+- migration từng bước,
+- tests cho invariant quan trọng,
+- feature flag cho rollout,
+- domain logic không dính chặt framework/persistence,
+- ít dependency vòng tròn.
+
+Ví dụ schema migration an toàn:
+
+```
+Muốn đổi user.name -> first_name + last_name
+
+1. Add column mới nullable
+2. Deploy code đọc được cả cũ và mới
+3. Dual-write nếu cần
+4. Backfill
+5. Switch read sang field mới
+6. Sau khi an toàn mới xóa field cũ
+```
+
+### Maintainability không phải over-engineering
+
+| Quyết định | Nhận xét |
+|------------|----------|
+| Monolith cho team nhỏ | Thường hợp lý |
+| Modular boundary rõ | Tốt nếu không quá nặng |
+| 30 microservices khi domain chưa rõ | Rủi ro cao |
+| Không backup production DB | Không chấp nhận được |
+| Không test payment invariant | Rủi ro cao |
+
+Maintainability tốt là chọn mức kỷ luật phù hợp với rủi ro.
+
+### Checklist tổng hợp
+
+**Reliability**
+
+- [ ] Một instance chết thì traffic có chuyển hướng không?
+- [ ] DB failover mất bao lâu và có mất data không?
+- [ ] Dependency chậm có timeout/circuit breaker không?
+- [ ] Retry có idempotency không?
+- [ ] Backup đã restore test chưa?
+
+**Scalability**
+
+- [ ] Load parameter chính là gì?
+- [ ] Bottleneck hiện ở đâu?
+- [ ] P95/P99 thay đổi thế nào khi tải tăng?
+- [ ] Có hot key/tenant không?
+- [ ] Scale app có làm DB chết nhanh hơn không?
+
+**Maintainability**
+
+- [ ] Người mới hiểu flow chính được không?
+- [ ] Có log/metric/trace đủ debug không?
+- [ ] Deploy/rollback có an toàn không?
+- [ ] Business rule quan trọng nằm ở đâu?
+- [ ] Migration có backward-compatible không?
+- [ ] Complexity là cần thiết hay do thiết kế tạo thêm?
+
+### Kết luận
+
+Ba mục tiêu này là khung đọc toàn bộ handbook. Mỗi chương sau đều là một cách cụ thể để đánh đổi giữa reliability, scalability và maintainability. Khi thiết kế hệ thống, hãy nói rõ mục tiêu nào quan trọng nhất và chi phí nào bạn chấp nhận.
 
 ---
 
-[← Trang chủ](../README.md) | [Tiếp theo: Dữ liệu được mô hình hóa như thế nào? →](./02-data-models.md)
+[← Trang chủ](../README.md) | [2. Data Models →](./02-data-models.md)

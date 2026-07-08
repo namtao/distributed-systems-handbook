@@ -4,94 +4,246 @@
 
 ## 22. Distributed System Patterns
 
-> **TL;DR:** Distributed transactions trong microservices là vấn đề khó — 2PC block khi coordinator fail, Saga chia thành local transactions với compensating actions, Outbox đảm bảo at-least-once event delivery, CDC sync dữ liệu giữa các hệ thống qua database log. Trong thực tế, tránh 2PC trong microservices; ưu tiên Saga + Outbox để đảm bảo eventual consistency mà không block.
+> **TL;DR:** Khi một business workflow đi qua nhiều service/database, transaction ACID một database không còn đủ. 2PC cho atomic commit nhưng có blocking/coupling lớn và không hợp với nhiều microservice độc lập. Saga chia workflow thành nhiều local transaction và compensation. Outbox đảm bảo business data và event được ghi atomic trong cùng DB transaction. CDC đọc database log để đồng bộ downstream như search/cache/analytics. Các pattern này thường cho at-least-once delivery, nên consumer phải idempotent.
 
-### Distributed Transaction Problem
+Vấn đề cốt lõi:
 
-Trong microservices, một business operation có thể span nhiều services/databases. Làm sao đảm bảo "tất cả thành công hoặc tất cả rollback"?
-
-### 2PC (Two-Phase Commit)
-
-→ Cơ chế 2PC được giải thích đầy đủ tại [Phần 9 — Consistency & Consensus](../part2-distributed/09-consistency-consensus.md).
-
-**Vấn đề cốt lõi trong microservices:** Coordinator crash sau khi tất cả participants vote "Yes" nhưng trước khi gửi lệnh Commit → participants **block vô thời hạn** (giữ locks, không thể serve requests khác). Với microservices chạy qua mạng, coordinator failure là scenario thường xuyên.
-
-→ Đây là lý do **Saga pattern** được ưa dùng hơn 2PC trong microservices.
-
-### Saga Pattern (Thực tế phổ biến hơn)
-
-Chia distributed transaction thành chuỗi local transactions. Mỗi step thành công → trigger step tiếp. Nếu step N thất bại → chạy **compensating transactions** ngược lại.
-
-**Choreography (không có orchestrator):**
 ```
-OrderService → [OrderCreated] → InventoryService → [StockReserved] → PaymentService
-                                                    ↓ nếu lỗi
-                                                [StockReleased] ← OrderService ← [PaymentFailed]
+Order Service tạo đơn
+Inventory Service giữ hàng
+Payment Service charge tiền
+Shipping Service tạo shipment
 ```
 
-**Orchestration (có orchestrator):**
+Không có một database transaction duy nhất bao trùm mọi service. Nếu bước 3 fail sau khi bước 1-2 đã commit, hệ thống phải biết tiếp tục, retry hoặc compensate.
+
+### 1. 2PC — Two-Phase Commit
+
+2PC được giải thích kỹ ở [Phần 9](../part2-distributed/09-consistency-consensus.md). Tóm tắt:
+
 ```
-Orchestrator → InventoryService: "Reserve stock"
-             ← "Done"
-Orchestrator → PaymentService: "Charge payment"
-             ← "Failed"
-Orchestrator → InventoryService: "Release stock" (compensate)
+Phase 1: coordinator hỏi participants có sẵn sàng commit không
+Phase 2: nếu tất cả YES, coordinator gửi COMMIT; nếu không, ROLLBACK
 ```
 
-| | Choreography | Orchestration |
-|-|-------------|--------------|
-| Coupling | Thấp (services không biết nhau) | Cao (orchestrator biết tất cả) |
-| Visibility | Khó trace | Dễ trace |
-| Complexity | Phức tạp khi nhiều steps | Đơn giản hơn |
+**Điểm đau trong microservices:**
 
-### Outbox Pattern
+- Participants có thể giữ lock trong lúc chờ quyết định.
+- Coordinator crash có thể làm transaction ở trạng thái in-doubt.
+- Coupling mạnh giữa services.
+- Khó phù hợp với external API như payment provider.
+- Long-running business workflow không hợp với lock dài.
 
-**Vấn đề:** Làm sao đảm bảo vừa lưu DB vừa publish event — không mất event, không duplicate?
+2PC có thể hợp trong môi trường kiểm soát như một database cluster hoặc hệ thống nội bộ có transaction manager rõ, nhưng thường không phải lựa chọn mặc định cho microservices.
+
+### 2. Saga Pattern
+
+Saga chia workflow thành chuỗi local transaction.
+
+```
+Create Order
+  -> Reserve Inventory
+  -> Authorize Payment
+  -> Create Shipment
+```
+
+Nếu một bước fail, chạy compensation cho các bước đã thành công.
+
+```
+Payment failed
+  -> Release Inventory
+  -> Cancel Order
+```
+
+Compensation không phải rollback thật. Nó là nghiệp vụ ngược để đưa hệ thống về trạng thái chấp nhận được.
+
+Ví dụ:
+
+- Charge tiền rồi ship fail -> refund/void payment.
+- Giữ hàng rồi payment fail -> release stock.
+- Gửi email rồi order cancel -> không thể "ungửi", có thể gửi email correction.
+
+### Orchestration vs Choreography
+
+**Orchestration**
+
+Một orchestrator điều phối các bước.
+
+```
+Order Workflow
+  -> Inventory.reserve()
+  -> Payment.authorize()
+  -> Shipping.create()
+  -> done
+```
+
+Ưu điểm:
+
+- Dễ nhìn workflow.
+- Retry/timeout/compensation tập trung.
+- Debug trạng thái dễ hơn.
+
+Nhược điểm:
+
+- Orchestrator biết nhiều service.
+- Có thể thành coupling point.
+
+**Choreography**
+
+Services phản ứng với event của nhau.
+
+```
+OrderCreated -> InventoryReserved -> PaymentAuthorized -> ShipmentCreated
+```
+
+Ưu điểm:
+
+- Loose coupling hơn.
+- Thêm consumer phụ dễ.
+
+Nhược điểm:
+
+- Flow phân tán, khó trace.
+- Dễ tạo event spaghetti.
+- Khó biết trạng thái tổng thể nếu thiếu observability.
+
+| | Orchestration | Choreography |
+|-|---------------|--------------|
+| Visibility | Tốt hơn | Khó hơn |
+| Coupling | Orchestrator coupling | Event contract coupling |
+| Workflow phức tạp | Dễ kiểm soát hơn | Dễ rối |
+| Thêm side effect phụ | Cần sửa orchestrator hoặc subscribe event | Dễ hơn |
+
+### Saga cần state machine
+
+Đừng chỉ bắn event tự do. Workflow nên có state rõ.
+
+```
+PENDING
+  -> INVENTORY_RESERVED
+  -> PAYMENT_AUTHORIZED
+  -> SHIPMENT_CREATED
+  -> COMPLETED
+
+FAILED_PAYMENT
+  -> INVENTORY_RELEASED
+  -> CANCELLED
+```
+
+State machine giúp retry, compensation và support/debug dễ hơn.
+
+### 3. Outbox Pattern
+
+Dual write là lỗi phổ biến:
 
 ```python
-# SAI — Dual write
 db.save(order)
-kafka.publish("order_created", order)  # Nếu crash ở đây?
+kafka.publish("OrderCreated", order)
 ```
 
-**Giải pháp:**
+Nếu app crash sau `db.save` nhưng trước `publish`, order đã tồn tại nhưng event mất.
+
+Outbox giải quyết bằng cách ghi business row và event row trong cùng DB transaction.
+
 ```sql
--- Trong cùng một DB transaction:
-INSERT INTO orders (id, status) VALUES (1, 'pending');
-INSERT INTO outbox (event_type, payload) VALUES ('order_created', '{...}');
+BEGIN;
+
+INSERT INTO orders (id, status)
+VALUES ('ord_123', 'created');
+
+INSERT INTO outbox_events (event_id, aggregate_id, type, payload, created_at)
+VALUES ('evt_123', 'ord_123', 'OrderCreated', '{...}', now());
+
 COMMIT;
-
--- Background process: đọc outbox → publish Kafka → xóa outbox entry
 ```
 
-**Đảm bảo:** Nếu DB transaction commit → event trong outbox → event SẼ được publish (at-least-once).
-Consumer phải **idempotent** vì có thể nhận duplicate.
-
-### Change Data Capture (CDC)
-
-**Vấn đề:** Sync dữ liệu từ PostgreSQL sang Elasticsearch/Redis/Data Warehouse mà không mất tính nhất quán.
-
-**Giải pháp:** Đọc PostgreSQL WAL (log tất cả thay đổi) → publish lên Kafka → consumers cập nhật.
+Relay process đọc outbox và publish ra broker.
 
 ```
-PostgreSQL → Debezium (CDC tool) → Kafka → Elasticsearch
-                                          → Redis
-                                          → BigQuery
+Outbox table -> relay -> Kafka/RabbitMQ/SNS/SQS
 ```
 
-**Đảm bảo:** Nếu PostgreSQL commit → CDC event xuất hiện trong Kafka (không mất). At-least-once delivery.
+Đảm bảo thực tế thường là at-least-once. Event có thể publish duplicate nếu relay crash sau publish nhưng trước khi mark published. Consumer phải idempotent theo `event_id`.
 
-### Chọn Pattern nào cho Distributed Transaction?
+Outbox cần:
 
-| Tình huống | Pattern |
-|-----------|---------|
-| 2-3 services, team quen SQL | 2PC (chấp nhận được cho internal) |
-| Nhiều services, long-running | Saga Orchestration |
-| Services độc lập, loose coupling | Saga Choreography |
-| Guarantee at-least-once publish | Outbox Pattern |
-| Sync DB → search index/cache | CDC (Debezium) |
+- `event_id`,
+- aggregate id/type,
+- payload,
+- created_at,
+- published_at/status,
+- retry_count,
+- last_error,
+- alert khi event kẹt.
 
-**Rule:** Trong microservices, tránh 2PC. Ưu tiên Saga + Outbox.
+### 4. Inbox Pattern
+
+Inbox lưu event đã nhận để consumer xử lý idempotent.
+
+```
+Consumer nhận event evt_123
+INSERT INTO inbox(event_id) nếu chưa tồn tại
+Process business logic
+Commit
+```
+
+Nếu event đến lại, insert fail hoặc thấy đã processed -> bỏ qua/trả success.
+
+Outbox bảo vệ producer không mất event. Inbox bảo vệ consumer khỏi duplicate side effect.
+
+### 5. CDC — Change Data Capture
+
+CDC đọc database log như WAL/binlog để phát hiện thay đổi đã commit.
+
+```
+PostgreSQL/MySQL
+  -> WAL/binlog
+  -> Debezium/CDC connector
+  -> Kafka
+  -> Elasticsearch/cache/warehouse
+```
+
+Hợp khi:
+
+- Đồng bộ DB sang search index.
+- Đưa thay đổi vào analytics.
+- Tạo event stream từ legacy database.
+- Tránh app dual write.
+
+Đánh đổi:
+
+- Schema change phải quản lý.
+- Connector lag cần monitor.
+- Consumer vẫn cần idempotent.
+- CDC event thường gần với row-level change, có thể không giàu business meaning bằng domain event.
+
+### Chọn pattern
+
+| Tình huống | Gợi ý |
+|------------|-------|
+| Workflow nhiều bước, cần compensation | Saga |
+| Workflow phức tạp cần visibility | Saga orchestration |
+| Side effects phụ, nhiều consumer độc lập | Choreography/EDA |
+| Ghi DB và publish event không được mất | Outbox |
+| Consumer cần dedupe duplicate event | Inbox |
+| Sync DB sang search/cache/analytics | CDC |
+| Cần atomic commit trong boundary kiểm soát chặt | 2PC có thể cân nhắc |
+
+### Checklist
+
+- [ ] Workflow có những state nào?
+- [ ] Bước nào có thể retry?
+- [ ] Bước nào cần compensation?
+- [ ] Compensation có thật sự đảo ngược được không?
+- [ ] Event publish có outbox không?
+- [ ] Consumer có idempotent/inbox không?
+- [ ] Có DLQ và replay tooling không?
+- [ ] Có trace/correlation id qua cả workflow không?
+- [ ] CDC lag/event kẹt có alert không?
+
+### Kết luận
+
+Distributed transaction trong microservices hiếm khi có rollback đẹp như một database transaction. Thiết kế thực tế thường là local transaction + event + retry + compensation + idempotency. Saga, Outbox, Inbox và CDC là các mảnh ghép để làm điều đó có kiểm soát.
 
 ---
 

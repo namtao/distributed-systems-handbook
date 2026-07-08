@@ -4,191 +4,254 @@
 
 ## 9. Consistency & Consensus
 
-> **TL;DR:** Consistency và Consensus là hai trụ cột lý thuyết của distributed systems. Linearizability đảm bảo hành xử như một bản sao duy nhất — mạnh nhưng tốn kém. CAP theorem cho thấy khi có network partition, phải chọn giữa consistency và availability. Raft là thuật toán consensus thực dụng nhất hiện nay (dùng trong etcd, Kubernetes). 2PC đảm bảo distributed transactions nhưng có thể bị block khi coordinator crash — đây là lý do microservices tránh 2PC.
+> **TL;DR:** Consistency nói về việc read thấy dữ liệu theo quy tắc nào. Consensus nói về cách nhiều node đồng thuận trên một giá trị hoặc một thứ tự log. Linearizability là consistency mạnh: hệ thống trông như một bản sao duy nhất. CAP không phải "chọn 2 trong 3"; khi partition xảy ra, hệ thống phải chọn ưu tiên consistency hay availability cho từng operation. Raft là thuật toán consensus phổ biến để replicate log qua majority. 2PC đảm bảo atomic commit nhiều participant nhưng có thể block khi coordinator gặp sự cố.
 
-### Linearizability — Nhất quán tuyệt đối
+Hai khái niệm dễ bị trộn:
 
-> **TL;DR (Linearizability):** Linearizability làm hệ thống phân tán "trông như" chỉ có một máy duy nhất. Sau khi một write hoàn thành, bất kỳ read nào từ bất kỳ node nào cũng phải thấy giá trị mới. Cost là performance và availability khi có partition.
+- **Consistency model:** client được phép nhìn thấy gì khi đọc/ghi.
+- **Consensus:** nhiều node thống nhất với nhau về một quyết định hoặc một thứ tự operation.
 
-**Là gì:** Hành xử như chỉ có **1 bản sao dữ liệu**, mọi operations đều atomic.
+Consensus thường được dùng để xây dựng storage/metadata có consistency mạnh, nhưng không phải mọi hệ thống consistent đều cần tự implement consensus.
 
-**Nghĩa thực tế:** Sau khi một write HOÀN THÀNH, mọi read sau đó phải thấy giá trị mới — không có ngoại lệ, không cần chờ sync.
+### 1. Linearizability
 
-**Khi nào cần:**
-- **Lock & Leader election:** Chỉ 1 node acquire lock tại 1 thời điểm
-- **Unique constraints:** Username không trùng (2 users đăng ký cùng lúc)
-- **Cross-channel coordination:** Upload ảnh xong mới gửi notification "ảnh đã sẵn sàng"
+Linearizability làm hệ thống phân tán trông như một object duy nhất.
 
-**Cost:** Linearizability + network partition = không thể có full availability (CAP theorem).
-
-### CAP Theorem — Hiểu đúng
-
-> **TL;DR (CAP):** CAP không phải "chọn 2 trong 3" — Partition tolerance không phải optional vì network partition luôn có thể xảy ra. Câu hỏi thực là: khi partition xảy ra, bạn chọn ngừng serve phần không đủ quorum (CP) hay tiếp tục serve với data có thể stale/conflict (AP)? Nhiều workload social/content/feed chấp nhận AP, còn finance/inventory/coordination thường chọn CP hoặc giới hạn availability để giữ correctness.
-
-3 tính chất:
-- **C:** Linearizability (consistency mạnh)
-- **A:** Mọi request đều nhận được response
-- **P:** Hoạt động khi network bị chia cắt
-
-**Sự thật:** **P không optional** trong hệ thống phân tán qua network — partition có thể xảy ra bất kỳ lúc nào. Câu hỏi thực là: **khi partition xảy ra, sacrifice C hay A cho từng operation cụ thể?**
-
-| | CP | AP |
-|-|-----|-----|
-| **Ưu tiên** | Consistency | Availability |
-| **Khi partition** | Ngừng serve requests (hoặc majority only) | Tiếp tục serve, có thể return stale data |
-| **Ví dụ** | HBase, ZooKeeper, etcd, PostgreSQL primary khi không đủ quorum/replica sync | Cassandra, DynamoDB, CouchDB |
-| **Phù hợp** | Ngân hàng, giao dịch quan trọng | Mạng xã hội, shopping cart |
-
-### PACELC — Mở rộng CAP Theorem
-
-**CAP chỉ nói về khi có Partition.** PACELC hỏi thêm: *khi không có Partition, trade-off là gì?*
+Quy tắc chính:
 
 ```
-PA/EL:  Khi Partition → ưu tiên Availability;   Bình thường → ưu tiên Latency
-PC/EC:  Khi Partition → ưu tiên Consistency;     Bình thường → ưu tiên Consistency
+Nếu write W hoàn thành trước khi read R bắt đầu,
+R phải thấy W hoặc một write mới hơn.
 ```
 
-| Database | PACELC | Nghĩa thực tế |
-|---------|--------|--------------|
-| DynamoDB | PA/EL | Mặc định ưu tiên availability và latency; có tùy chọn strongly consistent read trong phạm vi hỗ trợ |
-| Cassandra | PA/EL | Ghi nhanh, đọc có thể stale nếu chọn consistency level thấp |
-| PostgreSQL | PC/EC | Ưu tiên consistency trong một primary; HA/replication mode quyết định behavior khi failover/partition |
-| MongoDB | Tùy config | Read/write concern và replica set topology quyết định trade-off thực tế |
+Read chạy đồng thời với write có thể thấy giá trị cũ hoặc mới, miễn là có thể sắp xếp mọi operation vào một thứ tự hợp lệ tôn trọng real-time order.
 
-> **Tại sao PACELC quan trọng hơn CAP:** Partition rất hiếm xảy ra. Nhưng mỗi request đều phải chọn giữa Latency và Consistency. PACELC mô tả đúng hơn hành vi thực tế của database hàng ngày.
+**Hợp khi:**
 
-### Raft — Distributed Consensus Algorithm
+- Distributed lock.
+- Leader election metadata.
+- Unique username/email.
+- Inventory/reservation không được oversell.
+- Config/feature flag cần mọi node thấy thứ tự cập nhật rõ.
 
-> **TL;DR (Raft):** Raft giải quyết vấn đề "tất cả nodes đồng thuận về một giá trị/thứ tự" mà không cần một node trung tâm duy nhất (tránh single point of failure). Leader được bầu qua majority vote, mọi writes đi qua leader và được replicate đến majority trước khi commit. Raft chịu được tối đa (N-1)/2 node failures với N nodes.
+**Đánh đổi:**
 
-Dùng để: leader election, distributed lock, replicated state machine.
+- Thường cần coordination/quorum.
+- Latency cao hơn local read/write.
+- Khi network partition, một phần hệ thống có thể phải từ chối request để giữ correctness.
 
-**3 vai trò:** Leader (nhận requests), Follower (vote, nhận log), Candidate (đang tranh cử).
+Linearizability khác với serializability:
 
-**Leader Election:**
-```
-1. Mỗi Follower có election timeout ngẫu nhiên (150-300ms)
-2. Nếu không nhận heartbeat từ Leader → trở thành Candidate
-3. Gửi RequestVote đến tất cả nodes (tăng term lên 1)
-4. Nhận majority votes → trở thành Leader
-5. Leader gửi heartbeats định kỳ → ngăn election mới
-```
+| Khái niệm | Phạm vi |
+|-----------|---------|
+| **Linearizability** | Consistency của single-object/register/operation theo real-time order |
+| **Serializability** | Isolation của transactions, kết quả như chạy tuần tự |
 
-*Timeout ngẫu nhiên:* Tránh tất cả nodes timeout cùng lúc → split vote.
+Một hệ thống có thể serializable nhưng không linearizable nếu không tôn trọng real-time ordering giữa transaction.
 
-**Log Replication:**
-```
-Client → Leader: "Command X"
-Leader: append vào local log
-Leader → Followers: AppendEntries(X)
-Followers: append vào local log → ACK
-Leader: nhận majority ACK → commit, execute → reply client
-Leader → Followers: thông báo committed → Followers cũng commit
-```
+### 2. CAP Theorem
 
-**Fault tolerance:** 3 nodes chịu được 1 failure; 5 nodes chịu được 2 failures.
+CAP nói về hệ thống distributed khi có network partition.
 
-**Log Compaction (Snapshot) — Vấn đề thực tế:**
-```
-Raft log tăng mãi → restart phải replay hàng triệu entries → chậm
+| Chữ | Nghĩa |
+|-----|------|
+| **C - Consistency** | Trong CAP thường hiểu là linearizability |
+| **A - Availability** | Mọi request tới node còn sống đều nhận response không lỗi trong thời gian hữu hạn |
+| **P - Partition tolerance** | Hệ thống tiếp tục hoạt động dù network bị chia cắt |
 
-Giải pháp: Snapshot định kỳ
-1. Leader serialize state machine tại log index N
-2. Lưu snapshot + last_included_index + last_included_term
-3. Xóa các log entries trước index N
+Cách nói "chọn 2 trong 3" dễ gây hiểu nhầm. Trong hệ thống phân tán thật, partition là điều có thể xảy ra, nên câu hỏi thực là:
 
-InstallSnapshot RPC:
-  Khi follower bị tụt quá xa (leader đã compact các entries cần):
-  → Leader gửi toàn bộ snapshot qua InstallSnapshot RPC
-  → Follower reset state từ snapshot → tiếp tục append từ đó
-  → Tránh gửi cả chuỗi log entries dài qua mạng
+> Khi partition xảy ra, operation này nên giữ consistency hay giữ availability?
 
-Thực tế etcd: snapshot mỗi 10,000 entries (configurable)
-```
+| Khi partition | CP | AP |
+|---------------|----|----|
+| Ưu tiên | Consistency | Availability |
+| Hành vi | Từ chối request ở phía không đủ quorum | Tiếp tục phục vụ, có thể stale/conflict |
+| Hợp với | Lock, inventory, banking, metadata quan trọng | Feed, likes, cache, shopping cart merge được |
 
-**Dùng ở đâu:** etcd (Kubernetes), Consul, CockroachDB, TiKV.
+Không nên gắn nhãn cả database là CP/AP tuyệt đối. Nhiều hệ thống cho phép chọn per operation hoặc theo cấu hình, ví dụ read/write concern, consistency level, quorum, transaction mode.
 
-### 2PC — Two-Phase Commit (Distributed Transactions)
+### 3. PACELC
 
-> **TL;DR (2PC):** 2PC đảm bảo atomic commit trên nhiều nodes — tất cả commit hoặc tất cả rollback. Vấn đề nghiêm trọng: nếu coordinator crash sau phase 1, tất cả participants bị block giữ locks vô thời hạn cho đến khi coordinator recover. Đây là lý do microservices tránh 2PC và dùng SAGA pattern thay thế.
-
-Khi 1 transaction span nhiều nodes/databases → cần đảm bảo tất cả commit hoặc tất cả rollback.
+CAP chỉ nói khi có partition. PACELC hỏi thêm: khi không có partition, hệ thống ưu tiên latency hay consistency?
 
 ```
-Phase 1 (Prepare):
-  Coordinator → Node A: "Prepare to commit TXN #99"
-  Coordinator → Node B: "Prepare to commit TXN #99"
-
-  Node A: check constraints, lock rows, write WAL → "YES, I can commit"
-  Node B: check constraints, lock rows, write WAL → "YES, I can commit"
-
-Phase 2 (Commit):
-  Coordinator nhận YES từ TẤT CẢ → gửi COMMIT đến tất cả
-  Node A: commit TXN #99
-  Node B: commit TXN #99
+P: nếu có Partition, chọn A hay C?
+ELC: Else, khi bình thường, chọn Latency hay Consistency?
 ```
 
-**Vấn đề nghiêm trọng — Coordinator failure:**
+Ví dụ cách đọc:
+
+| Kiểu | Nghĩa |
+|------|------|
+| **PA/EL** | Khi partition ưu tiên availability; bình thường ưu tiên latency |
+| **PC/EC** | Khi partition ưu tiên consistency; bình thường cũng ưu tiên consistency |
+
+PACELC hữu ích vì partition hiếm hơn request bình thường. Mỗi request thường vẫn đang đánh đổi giữa latency và freshness/consistency.
+
+### 4. Consensus là gì?
+
+Consensus là bài toán nhiều node phải đồng thuận về cùng một giá trị, bất chấp node crash hoặc network delay trong giới hạn giả định.
+
+Các use case:
+
+- Leader election.
+- Replicated log.
+- Distributed metadata.
+- Cluster membership.
+- Configuration change.
+
+Một replicated state machine thường hoạt động như sau:
+
 ```
-Phase 1 xong, Node A và B đã vote YES, đang chờ commit...
-Coordinator CRASH!
-
-Node A và B:
-  → Đang giữ locks (không thể serve requests khác)
-  → Không biết commit hay rollback
-  → Phải chờ Coordinator recover → có thể NHIỀU GIÂY hoặc phút
-
-→ "In-doubt transactions" — nodes bị block cho đến khi coordinator recover
-```
-→ Đây là lý do Microservices **tránh 2PC** → dùng SAGA pattern thay thế (xem Phần IV).
-
-### ZooKeeper — Coordination Service
-
-ZooKeeper không phải database thông thường — nó là **distributed coordination service**: lưu metadata nhỏ với strong consistency để các nodes phối hợp với nhau.
-
-**Các use cases chính:**
-```
-1. Leader election:
-   Tất cả nodes tạo ephemeral node /election/candidate-{id}
-   → Node có ID nhỏ nhất = Leader
-   → Nếu Leader crash: ephemeral node tự xóa → election mới
-
-2. Distributed locks:
-   /lock không tồn tại → acquire (tạo ephemeral node)
-   /lock tồn tại → chờ (watch cho đến khi node bị xóa)
-
-3. Service discovery:
-   /services/payment-service/instance-1 → "host:port"
-   /services/payment-service/instance-2 → "host:port"
-   Clients đọc ZooKeeper để biết service đang ở đâu
-
-4. Config management:
-   /config/feature-flags/dark-mode → "true"
-   Apps watch path → tự update khi config thay đổi
+1. Mọi command được đưa vào một log có thứ tự giống nhau trên majority replicas.
+2. Mỗi replica apply log theo cùng thứ tự.
+3. Nếu state machine deterministic, state cuối sẽ giống nhau.
 ```
 
-### Total Order Broadcast
+### 5. Raft
 
-**Vấn đề:** Trong distributed system, events từ nhiều nodes → không có "thứ tự" tự nhiên.
+Raft là thuật toán consensus được thiết kế để dễ hiểu hơn Paxos. Nó được dùng trong các hệ như etcd, Consul, TiKV và nhiều hệ thống metadata/coordination khác.
 
-**Total Order Broadcast đảm bảo:**
-1. **Reliability:** Mọi node nhận mọi message (nếu không crash)
-2. **Total order:** Mọi node nhận messages theo **cùng một thứ tự**
+Ba vai trò:
 
-**Tại sao quan trọng:** Raft log replication là một dạng Total Order Broadcast — đảm bảo tất cả replicas apply commands theo cùng thứ tự → nhất quán.
+- **Leader:** nhận client request, replicate log.
+- **Follower:** nhận AppendEntries, vote.
+- **Candidate:** trạng thái tạm thời khi tranh cử leader.
 
-**Linearizability vs Total Order Broadcast:**
-- Linearizability: mọi operation có vẻ xảy ra "ngay tức thì"
-- Total Order Broadcast: messages được delivered theo thứ tự nhất quán
-- Có thể implement linearizable storage từ total order broadcast và ngược lại
+### Raft Leader Election
+
+```
+1. Follower không nhận heartbeat trong election timeout.
+2. Nó tăng term, trở thành candidate.
+3. Gửi RequestVote tới các node khác.
+4. Nhận majority vote -> trở thành leader.
+5. Leader gửi heartbeat để duy trì quyền leader.
+```
+
+Election timeout thường được random hóa để giảm khả năng nhiều node tranh cử cùng lúc.
+
+### Raft Log Replication
+
+```
+Client -> Leader: command X
+Leader append X vào log local
+Leader gửi AppendEntries(X) tới followers
+Followers append và ACK
+Leader nhận ACK từ majority -> commit X
+Leader apply X vào state machine và trả lời client
+Followers apply khi biết entry đã commit
+```
+
+Với `N` node, Raft chịu được tối đa `floor((N - 1) / 2)` node failure nếu còn majority.
+
+```
+3 nodes -> chịu được 1 node failure
+5 nodes -> chịu được 2 node failures
+```
+
+Điều này không có nghĩa hệ thống luôn available trong mọi partition. Nhóm không có majority phải dừng commit để tránh split-brain.
+
+### Log Compaction / Snapshot
+
+Raft log không thể tăng mãi. Hệ thống cần snapshot state machine tại một log index rồi xóa log cũ đã được snapshot.
+
+```
+Log entries: 1..1,000,000
+Snapshot tại index 900,000
+Giữ snapshot + log 900,001..1,000,000
+```
+
+Nếu follower tụt quá xa và leader đã xóa log cũ, leader gửi snapshot để follower bắt kịp. Tần suất snapshot là cấu hình vận hành, không nên coi một con số cụ thể là mặc định cho mọi hệ.
+
+### 6. 2PC — Two-Phase Commit
+
+2PC giải quyết atomic commit giữa nhiều participant: hoặc tất cả commit, hoặc tất cả rollback.
+
+```
+Phase 1: Prepare
+  Coordinator -> Participant A: prepare?
+  Coordinator -> Participant B: prepare?
+  A/B ghi log, giữ lock, trả YES/NO
+
+Phase 2: Commit/Rollback
+  Nếu tất cả YES -> gửi COMMIT
+  Nếu có NO -> gửi ROLLBACK
+```
+
+**Vấn đề chính: blocking**
+
+```
+A và B đã vote YES, đang giữ lock.
+Coordinator crash trước khi gửi COMMIT/ROLLBACK.
+
+A và B không biết quyết định cuối.
+Chúng phải chờ coordinator recover hoặc cơ chế recovery tương đương.
+```
+
+2PC phù hợp trong một số môi trường được kiểm soát, nhưng trong microservices độc lập nó thường làm coupling và failure mode nặng hơn. Vì vậy nhiều hệ thống dùng saga/outbox/compensation thay vì distributed transaction đồng bộ.
+
+### 7. ZooKeeper / etcd / Coordination Service
+
+Coordination service lưu metadata nhỏ nhưng quan trọng với consistency mạnh.
+
+Use case:
+
+- Leader election.
+- Service discovery metadata.
+- Distributed configuration.
+- Membership.
+- Locks/leases với điều kiện đúng.
+
+Ví dụ ZooKeeper leader election thường dùng ephemeral sequential nodes:
+
+```
+/election/candidate-0001
+/election/candidate-0002
+/election/candidate-0003
+
+Node có sequence nhỏ nhất là leader.
+Nếu leader session mất, ephemeral node bị xóa.
+Node kế tiếp trở thành leader.
+```
+
+Lưu ý: distributed lock qua ZooKeeper/etcd vẫn cần thiết kế fencing nếu lock bảo vệ tài nguyên bên ngoài.
+
+### 8. Total Order Broadcast
+
+Total Order Broadcast đảm bảo mọi node deliver cùng tập message theo cùng một thứ tự.
+
+Tính chất chính:
+
+- Nếu một message được deliver bởi một node đúng, các node đúng khác cuối cùng cũng deliver.
+- Mọi node deliver message theo cùng thứ tự.
+
+Raft log replication có thể được nhìn như một cách cung cấp total order cho commands. Nếu mọi replica apply commands theo cùng thứ tự, state machine deterministic sẽ hội tụ cùng state.
+
+Linearizable storage và total order broadcast có quan hệ rất gần: có thể xây dựng cái này từ cái kia với giả định phù hợp.
+
+### Checklist chọn consistency/coordination
+
+| Câu hỏi | Gợi ý |
+|---------|-------|
+| Read sau write có bắt buộc thấy ngay không? | Cân nhắc linearizable read hoặc đọc từ leader/quorum |
+| Operation có thể stale mà vẫn đúng không? | Eventual consistency có thể đủ |
+| Có cần duy nhất toàn cục không? | Cần coordination/constraint mạnh |
+| Có thể merge conflict theo domain không? | AP/eventual có thể phù hợp |
+| Metadata cluster có quan trọng không? | Dùng coordination service/consensus |
+| Distributed transaction có bắt buộc không? | Nếu không, ưu tiên outbox/saga để giảm coupling |
 
 ### Đọc thêm
 
 - Martin Kleppmann — *Designing Data-Intensive Applications*, chương 9.
-- Diego Ongaro, John Ousterhout — *In Search of an Understandable Consensus Algorithm* (Raft).
-- Daniel Abadi — PACELC theorem.
-- Gilbert & Lynch — *Brewer's Conjecture and the Feasibility of Consistent, Available, Partition-Tolerant Web Services*.
+- Diego Ongaro, John Ousterhout — *In Search of an Understandable Consensus Algorithm*.
+- Seth Gilbert, Nancy Lynch — *Brewer's Conjecture and the Feasibility of Consistent, Available, Partition-Tolerant Web Services*.
+- Daniel Abadi — PACELC.
+
+### Kết luận
+
+Consistency là contract bạn hứa với client. Consensus là một trong các cách xây contract mạnh đó trên nhiều node. Hãy chọn mức consistency theo invariant thật của sản phẩm, không theo nhãn database hoặc khẩu hiệu CAP đơn giản hóa.
 
 ---
 
-[← Distributed Problems](./08-distributed-problems.md) | [Tiếp theo: Batch & Stream Processing →](./10-batch-stream-processing.md)
+[← 8. Distributed Problems](./08-distributed-problems.md) | [10. Batch & Stream Processing →](./10-batch-stream-processing.md)

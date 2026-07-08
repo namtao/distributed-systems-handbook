@@ -4,133 +4,241 @@
 
 ## 13. Cơ sở dữ liệu: Chọn đúng
 
-> **TL;DR:** SQL phù hợp cho dữ liệu có quan hệ chặt, cần ACID và schema ổn định. NoSQL phù hợp khi cần scale ngang nhanh, schema linh hoạt hoặc access pattern đặc thù. Index là công cụ mạnh nhất để tối ưu query — nhưng index sai còn tệ hơn không có index. Connection pooling là bắt buộc trong production để tránh DB bị quá tải bởi overhead mở/đóng kết nối.
+> **TL;DR:** Chọn database bắt đầu từ access pattern và invariant, không bắt đầu từ tên công nghệ. SQL thường hợp cho dữ liệu quan hệ, transaction và constraint mạnh. Document/key-value hợp khi query theo key hoặc theo document tự chứa. Search engine hợp full-text search. Columnar/OLAP hợp analytics. Index giúp read nhanh hơn nhưng làm write/migration tốn hơn. Connection pooling cần được sizing theo workload thật, không theo con số cố định.
 
-### SQL vs NoSQL
+Một hệ thống lớn có thể dùng nhiều loại storage cùng lúc:
+
+```
+PostgreSQL: source of truth cho order/payment
+Redis: cache/session/rate limit
+Elasticsearch/OpenSearch: search index
+S3/object storage: file/blob
+BigQuery/Snowflake/ClickHouse: analytics
+Kafka: event log
+```
+
+Điểm quan trọng là mỗi storage có vai trò rõ. Tránh dùng một công cụ cho mọi thứ chỉ vì team đang quen.
+
+### 1. Bắt đầu từ câu hỏi đúng
+
+Trước khi chọn database, trả lời:
+
+- Query chính là gì?
+- Read/write ratio thế nào?
+- Dữ liệu có quan hệ phức tạp không?
+- Cần transaction/constraint mạnh không?
+- Data size và growth ra sao?
+- Latency mục tiêu là bao nhiêu?
+- Có cần search text, analytics, graph traversal không?
+- Khi stale data xuất hiện, hậu quả là gì?
+
+### 2. So sánh nhanh
+
+| Loại | Hợp khi | Không hợp khi |
+|------|---------|---------------|
+| **Relational SQL** | Transaction, JOIN, constraint, query linh hoạt | Scale ngang với nhiều cross-shard transaction |
+| **Document** | Object tự chứa, schema thay đổi, query theo document | Quan hệ nhiều-nhiều phức tạp |
+| **Key-value** | `get/set` theo key, cache/session | Query nhiều chiều |
+| **Wide-column/LSM** | Write-heavy, scale theo partition key | Ad-hoc query/JOIN |
+| **Search engine** | Full-text search, ranking, typo, faceting | Source of truth transaction |
+| **Graph** | Traverse quan hệ nhiều tầng | CRUD/reporting phổ thông |
+| **Columnar OLAP** | Scan nhiều rows, ít cột, analytics | Transaction nhỏ cập nhật liên tục |
+| **Object storage** | File/blob lớn, rẻ, bền | Query row-level, transaction |
+
+### 3. SQL vs NoSQL
 
 | Tiêu chí | SQL | NoSQL |
 |---------|-----|-------|
-| Cấu trúc | Bảng, schema cố định | Document/Key-Value/Graph/Column |
-| Quan hệ | JOIN mạnh, foreign key | Hạn chế JOIN |
-| Nhất quán | ACID (mạnh) | BASE (eventual) |
-| Scale ngang | Khó | Dễ |
-| Truy vấn | Phức tạp, linh hoạt | Tối ưu cho access pattern cụ thể |
-| Ví dụ | PostgreSQL, MySQL | MongoDB, Cassandra, Redis |
+| Data model | Bảng, schema rõ | Document, key-value, wide-column, graph |
+| Constraint | Mạnh | Tùy hệ, thường đẩy nhiều logic sang app |
+| Transaction | Mạnh trong phạm vi hỗ trợ | Tùy hệ và phạm vi |
+| Query | Linh hoạt, JOIN tốt | Tối ưu theo access pattern |
+| Scale | Vertical tốt, horizontal phức tạp hơn khi nhiều JOIN | Thường thiết kế scale ngang theo key |
 
-*Thực tế:* Hệ thống lớn thường dùng cả hai — SQL cho core business data, NoSQL cho cache/session/analytics.
+Không nên chọn NoSQL chỉ vì "scale". Nếu dữ liệu cần invariant chặt và query linh hoạt, NoSQL có thể làm app phức tạp hơn.
 
-**Khi nào dùng SQL:** Dữ liệu có quan hệ chặt, cần ACID, schema ổn định (ngân hàng, thương mại điện tử).
-**Khi nào dùng NoSQL:** Schema linh hoạt, cần scale ngang nhanh, không cần ACID chặt (mạng xã hội, logging).
+Không nên chọn SQL cho mọi thứ. Nếu workload là cache key-value hoặc full-text search, công cụ chuyên dụng có thể phù hợp hơn.
 
-### Sharding — Tham khảo [Phần 6](../part2-distributed/06-partitioning.md)
+### 4. Index
 
-Tổng hợp nhanh:
+Index là cấu trúc dữ liệu phụ giúp tìm row nhanh hơn.
 
-| Chiến lược | Dùng khi |
-|-----------|---------|
-| Range-based | Cần range queries, data phân bố đều |
-| Hash-based | Cần phân bố đều, ít range queries |
-| Geo-based | Multi-region, GDPR, giảm latency theo vị trí |
-
-> **Shard key quan trọng nhất:** Phân bố đều data + thường xuất hiện trong WHERE clause.
-
-### Index
-
-**Khi nào tạo index:** Cột trong WHERE/JOIN/ORDER BY, bảng > 100K rows.
-
-**Không nên index:** Cột ít giá trị phân biệt (boolean, status), cột hiếm khi query, bảng nhỏ.
-
-**Composite index:** `(country, city)` phục vụ query theo `country` hoặc `country + city`, nhưng KHÔNG phục vụ query chỉ theo `city` — thứ tự columns quan trọng!
-
-**Trade-off:** Index tăng tốc reads nhưng làm chậm writes (INSERT/UPDATE phải update index).
-
-### Database Index Deep Dive
-
-**Cách B-Tree Index hoạt động (PostgreSQL/MySQL):**
-```
-Index trên cột "email":
-Lưu trên disk như B-Tree với keys = email values, values = row pointers
-
-Query: WHERE email = 'nam@test.com'
-→ B-Tree search: O(log n) → tìm pointer → fetch row từ disk
-→ Nhanh hơn full scan O(n) rất nhiều khi n lớn
-```
-
-**Covering Index — Index che phủ cả query:**
 ```sql
--- Query:
-SELECT name, email FROM users WHERE email = 'nam@test.com';
+CREATE INDEX idx_users_email ON users(email);
 
--- Index chỉ trên (email):
-→ Tìm email trong index → có pointer → fetch row để lấy name
-→ 2 disk operations
-
--- Index trên (email, name) — covering index:
-→ Tìm email trong index → cả name đã có trong index node!
-→ Không cần fetch row → 1 disk operation, nhanh hơn nhiều
+SELECT *
+FROM users
+WHERE email = 'nam@example.com';
 ```
 
-**Index Selectivity:**
-```
-Selectivity = unique values / total rows
+Nếu index phù hợp, database không cần scan toàn bảng.
 
-email: 1M unique / 1M rows → selectivity = 1.0 (perfect, index hiệu quả cao)
-gender: 2 unique / 1M rows  → selectivity = 0.000002 (kém, index không hiệu quả)
-status: 10 unique / 1M rows → selectivity thấp → WHERE status='active' = 80% rows → full scan tốt hơn
-```
+**Tạo index khi:**
 
-**Partial Index — Index chỉ một phần:**
+- Cột xuất hiện thường xuyên trong `WHERE`, `JOIN`, `ORDER BY`.
+- Query chọn một phần nhỏ của bảng.
+- Query nằm trên critical path.
+
+**Cẩn thận khi:**
+
+- Cột có selectivity thấp, ví dụ boolean hoặc status mà giá trị phổ biến chiếm phần lớn bảng.
+- Bảng nhỏ, full scan có thể rẻ hơn.
+- Write rất nhiều; mỗi index làm insert/update/delete tốn thêm.
+- Index lớn làm tốn disk và cache.
+
+### Composite index
+
+Thứ tự cột quan trọng.
+
 ```sql
--- 90% orders là 'completed', chỉ cần query 'pending'
-CREATE INDEX ON orders(created_at)
+CREATE INDEX idx_orders_user_created
+ON orders(user_id, created_at);
+```
+
+Index này hợp cho:
+
+```sql
+WHERE user_id = 123
+ORDER BY created_at DESC
+```
+
+Nhưng thường không giúp tốt cho query chỉ có:
+
+```sql
+WHERE created_at > '2026-01-01'
+```
+
+Vì `created_at` không phải prefix đầu của index.
+
+### Covering index
+
+Nếu index chứa đủ cột query cần, database có thể trả kết quả từ index mà không cần fetch row chính.
+
+```sql
+CREATE INDEX idx_users_email_name
+ON users(email, name);
+
+SELECT name
+FROM users
+WHERE email = 'nam@example.com';
+```
+
+Covering index có thể nhanh hơn, nhưng index lớn hơn và write tốn hơn.
+
+### Partial index
+
+Index chỉ một phần dữ liệu.
+
+```sql
+CREATE INDEX idx_pending_orders_created
+ON orders(created_at)
 WHERE status = 'pending';
--- → Index nhỏ hơn, nhanh hơn cho đúng use case
 ```
 
-**Explain Plan — Debug slow queries:**
+Hợp khi query tập trung vào subset nhỏ, ví dụ đơn `pending` trong bảng phần lớn là `completed`.
+
+### Explain plan
+
+Không đoán index bằng cảm giác. Dùng explain plan.
+
 ```sql
-EXPLAIN ANALYZE SELECT * FROM orders WHERE user_id = 1 ORDER BY created_at DESC;
-
-Output:
-  Index Scan using orders_user_id_created_at_idx  (cost=0.43..8.45 rows=10)
-  → Index được dùng ✅
-
-  Seq Scan on orders  (cost=0.00..52000.00 rows=1000000)
-  → Full table scan, cần index ❌
+EXPLAIN ANALYZE
+SELECT *
+FROM orders
+WHERE user_id = 123
+ORDER BY created_at DESC
+LIMIT 20;
 ```
 
-**N+1 Query Problem (hay gặp trong ORM):**
+Nhìn các dấu hiệu:
+
+- Có dùng index không?
+- Rows estimated có lệch xa rows actual không?
+- Có sort lớn không?
+- Có nested loop trên tập lớn không?
+- Query chậm vì CPU, I/O, lock hay network?
+
+### 5. N+1 query
+
+N+1 thường gặp khi ORM lazy load relation.
+
 ```python
-# N+1 problem:
-orders = Order.all()  # 1 query
+orders = Order.all()          # 1 query
 for order in orders:
-    user = User.find(order.user_id)  # N queries!!!
-# 1 + N queries tổng cộng → cực chậm khi N lớn
-
-# Fix: Eager loading
-orders = Order.includes(:user).all()  # 1 query với JOIN
-# hoặc: IN clause
-user_ids = orders.map(&:user_id)
-users = User.where(id: user_ids)  # 1 query với IN(...)
+    print(order.user.name)    # N query
 ```
 
-### Connection Pooling
+Cách giảm:
+
+- Eager loading.
+- JOIN.
+- Batch query bằng `WHERE id IN (...)`.
+- DataLoader pattern cho GraphQL.
+
+### 6. Connection pooling
+
+Mở connection database không miễn phí: cần socket, authentication, memory và server process/thread tùy database. Con số cụ thể phụ thuộc database, driver, TLS, config và workload.
+
+Connection pool giữ một số connection mở sẵn để tái sử dụng.
 
 ```
-Vấn đề: Mỗi DB connection tốn ~5MB RAM, overhead để tạo (~50ms)
-        1000 req/s × mỗi request mở/đóng connection = DB bị quá tải
-
-Connection Pool: Giữ sẵn pool connections (10-50), tái sử dụng
-
-App Server → Pool (10 connections mở sẵn)
-           → Khi có request: lấy connection từ pool
-           → Khi xong: trả lại pool (không đóng)
-
-PostgreSQL sizing: CPU cores × 2 + disk spindles ≈ connection pool size
-Ví dụ: 4 core server → pool 10-20 connections
+App instance
+  -> pool 20 connections
+  -> PostgreSQL/MySQL
 ```
 
-PgBouncer (PostgreSQL): connection pooler phổ biến — một app server có thể share ít connections.
+Pool quá nhỏ:
+
+- Request phải chờ connection.
+- Latency tăng.
+
+Pool quá lớn:
+
+- Database bị quá nhiều connection.
+- Context switching/memory tăng.
+- Query cùng lúc quá nhiều làm I/O/lock contention nặng hơn.
+
+Sizing nên dựa trên:
+
+- Số app instances.
+- Query latency.
+- Database max connections.
+- CPU/I/O của database.
+- Pool wait time.
+- Transaction duration.
+
+PostgreSQL thường dùng PgBouncer khi cần pool phía ngoài app, đặc biệt khi có nhiều app instance hoặc serverless workload.
+
+### 7. Chọn database theo bài toán
+
+| Bài toán | Nghiêng về |
+|----------|------------|
+| Order/payment/core business | PostgreSQL/MySQL hoặc relational DB mạnh |
+| User session/cache | Redis/Memcached |
+| Product catalog dạng document | Document DB hoặc SQL JSON tùy query |
+| Full-text search | Elasticsearch/OpenSearch/Solr |
+| Metrics/time-series | Time-series DB hoặc columnar/LSM tùy scale |
+| Event log/integration | Kafka/Pulsar |
+| File/image/video | Object storage như S3-compatible storage |
+| Analytics dashboard | Warehouse/lakehouse/columnar DB |
+| Relationship traversal | Graph DB nếu SQL recursive/JOIN không còn phù hợp |
+
+### Checklist chọn database
+
+- [ ] Source of truth là gì?
+- [ ] Query quan trọng nhất là gì?
+- [ ] Có cần ACID transaction không?
+- [ ] Có cần foreign key/unique/check constraint không?
+- [ ] Read/write ratio và data growth ra sao?
+- [ ] Index nào cần có, write cost có chấp nhận được không?
+- [ ] Có cần shard không, shard key là gì?
+- [ ] Backup/restore đã test chưa?
+- [ ] Migration schema lớn chạy thế nào?
+- [ ] Observability: slow query, pool wait, lock, replication lag có đo không?
+
+### Kết luận
+
+Database tốt nhất là database khớp với access pattern và invariant của hệ thống. SQL là mặc định rất mạnh cho core business data; các storage khác nên được thêm khi workload có lý do rõ: cache, search, analytics, event log hoặc file storage.
 
 ---
 
